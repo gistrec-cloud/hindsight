@@ -16,8 +16,10 @@ mesh_interface: wg-fleet
 # ── Образы: только по digest (render.py проверяет). Апгрейд = новый digest,
 # перед ним pg_dump — отката схемы у Hindsight нет (docs/operations.md). ──
 # Свой образ: slim 1.3.1 + extra local-onnx + запечённые модели. Собирает
-# .github/workflows/image.yml; digest берётся из итога прогона.
-api_image: ""
+# .github/workflows/image.yml; digest берётся из итога прогона. Сейчас — сборка
+# infra (коммит в теге) из того же Dockerfile; отличается только меткой
+# org.opencontainers.image.source, модели и пакеты те же.
+api_image: "ghcr.io/gistrec-cloud/hindsight-api-onnx:1.3.1-a40015ea761b4f218d949f34e6a21cb073999ff2@sha256:389e6608145aaf40fdbeda9fff6785a0480c1c9a154ddb6aa63edd2e912219b4"
 cp_image: "ghcr.io/vectorize-io/hindsight-control-plane:1.3.1@sha256:f3ebcf07073f7e18345907b8ee0776066f05ae46b40f01af3568fe0db217532c"
 # pgvector 0.8.7 на PG 17 (trixie). Мажор PG не менять без dump/restore.
 postgres_image: "docker.io/pgvector/pgvector:0.8.7-pg17-trixie@sha256:89947206f52eac3a9df9b663df7e76987cbdc623be6576b3a524953d568700d7"
