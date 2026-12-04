@@ -1,0 +1,163 @@
+---
+# Настройки деплоя Hindsight (deploy/deploy.sh → deploy/render.py). Здесь всё
+# несекретное; секреты — 1Password по ссылкам из deploy/secrets.tpl.json.
+# Машинно-локальные переопределения — deploy/local.yaml (gitignored), тот же формат.
+
+# ── Хост ──
+# ssh-алиас (~/.ssh/config). Команды на хосте — через sudo -n.
+host: germany-02
+# Публичный адрес edge берётся из A-записи этого имени (DoH, не локальный
+# резолвер) и сверяется с адресами на хосте: в репозитории адресов нет.
+edge_dns_name: germany-02.vps.gistrec.cloud
+# Адрес в меше (WireGuard) — с этого интерфейса на хосте: hostPort API для
+# парента netdata.
+mesh_interface: wg-fleet
+
+# ── Образы: только по digest (render.py проверяет). Апгрейд = новый digest,
+# перед ним pg_dump — отката схемы у Hindsight нет (docs/operations.md). ──
+# Свой образ: slim 1.3.1 + extra local-onnx + запечённые модели. Собирает
+# .github/workflows/image.yml; digest берётся из итога прогона.
+api_image: ""
+cp_image: "ghcr.io/vectorize-io/hindsight-control-plane:1.3.1@sha256:f3ebcf07073f7e18345907b8ee0776066f05ae46b40f01af3568fe0db217532c"
+# pgvector 0.8.7 на PG 17 (trixie). Мажор PG не менять без dump/restore.
+postgres_image: "docker.io/pgvector/pgvector:0.8.7-pg17-trixie@sha256:89947206f52eac3a9df9b663df7e76987cbdc623be6576b3a524953d568700d7"
+# Edge: nginx без root (uid 101, слушает 8080/8443) и lego для сертификатов.
+edge_image: "docker.io/nginxinc/nginx-unprivileged:1.31.7-alpine@sha256:b5047b9b76845eac124358373c6852377c52e4b05834a47647e955dd91cb8f1e"
+lego_image: "docker.io/goacme/lego:v5.8.2@sha256:35bc1a435059c2404229a97485668e74c1152dd0233fbe896bfc18c3961e6392"
+
+namespace: hindsight
+k3s_manifests_dir: /var/lib/rancher/k3s/server/manifests
+
+# ── Экспозиция: hostPort с hostIP — DNAT portmap матчится только на этот
+# адрес; NodePort не используется (без nodeport-addresses k3s он смотрит во все
+# адреса узла). ──
+# Метрики и проба API для парента netdata — по меш-адресу (mesh_interface),
+# порт из диапазона, который ufw хоста уже пускает по wg.
+api_host_port: 31888
+# Кому из меша можно к API напрямую (NetworkPolicy, ipBlock; источник после
+# DNAT не меняется). Доступ с самого узла пускает правило kube-router.
+api_allow_from: [10.10.0.0/24]
+# Публичный вход: edge на :80/:443 адреса из edge_dns_name. На germany-02 — наш
+# из трёх (на двух других соседский xray и nginx), DNAT их не касается.
+api_hostname: hindsight.gistrec.cloud
+ui_hostname: hindsight-ui.gistrec.cloud
+# Let's Encrypt HTTP-01 через webroot edge. Staging — для первого прогона:
+# сертификат недоверенный, зато лимиты LE не тратятся. Смена staging ↔ боевой
+# сама выпускает новый сертификат (у каждого свой каталог на томе). Email
+# аккаунта LE — поле acme_email в 1Password.
+acme_staging: true
+edge_cert_storage: 64Mi
+# Лимиты на клиентский IP. Burst большой: retain с хуков приходит пачками.
+edge_rate: 20r/s
+edge_burst: 100
+edge_conn_limit: 32
+# retain с полным транскриптом сессии; загрузка файлов в Hindsight выключена.
+edge_max_body: 32m
+
+# ── Ресурсы: Burstable (requests < limits), чтобы при нехватке памяти на хосте
+# OOM-killer выбирал наши поды раньше соседских процессов. ──
+priority_value: 1000
+api_resources:
+  requests: { cpu: 250m, memory: 1Gi, ephemeral-storage: 256Mi }
+  limits: { cpu: "2", memory: 2560Mi, ephemeral-storage: 1Gi }
+cp_resources:
+  requests: { cpu: 50m, memory: 128Mi, ephemeral-storage: 64Mi }
+  limits: { cpu: 500m, memory: 384Mi, ephemeral-storage: 512Mi }
+postgres_resources:
+  requests: { cpu: 100m, memory: 384Mi, ephemeral-storage: 128Mi }
+  limits: { cpu: "1", memory: 1Gi, ephemeral-storage: 1Gi }
+edge_resources:
+  requests: { cpu: 20m, memory: 32Mi, ephemeral-storage: 32Mi }
+  limits: { cpu: 500m, memory: 128Mi, ephemeral-storage: 256Mi }
+lego_resources:
+  requests: { cpu: 5m, memory: 32Mi }
+  limits: { cpu: 200m, memory: 128Mi }
+
+# ── Postgres ──
+postgres_db: hindsight
+postgres_user: hindsight
+postgres_storage: 10Gi
+postgres_settings:
+  shared_buffers: 192MB
+  effective_cache_size: 512MB
+  max_connections: "40"
+  work_mem: 8MB
+  maintenance_work_mem: 128MB
+  max_wal_size: 1GB
+  wal_compression: "on"
+  checkpoint_timeout: 15min
+  idle_in_transaction_session_timeout: 10min
+# Под суперпользователем при initdb, чтобы роль приложения обходилась без
+# superuser: миграции пропускают CREATE EXTENSION для уже стоящих.
+postgres_extensions: [vector, pg_trgm, btree_gin]
+
+# ── API ──
+worker_id: hindsight-1
+api_termination_grace: 90
+
+# ── LLM ── всё меняется здесь, шаблоны не трогать. Хост ходит в
+# api.anthropic.com напрямую, реле не нужно.
+llm_provider: anthropic
+llm_model: claude-haiku-5-5
+llm_base_url: ""
+# "" = не выставлять. У anthropic ручки нет: Hindsight игнорирует значение и
+# пишет предупреждение в лог (llm_interface.py, _warn_reasoning_effort_unsupported).
+llm_reasoning_effort: ""
+llm_max_concurrent: 4
+# Переопределения по операциям → HINDSIGHT_API_<ОПЕРАЦИЯ>_LLM_<ПОЛЕ>.
+# Операции: retain, reflect, consolidation, mental_model_refresh. Поля:
+# provider, model, base_url, reasoning_effort, max_concurrent, max_retries,
+# timeout. Пустое поле не выставляется — операция берёт общее значение. Ключ
+# другого провайдера для операции — в llm_secret_env
+# (HINDSIGHT_API_<ОПЕРАЦИЯ>_LLM_API_KEY). Пример:
+#   consolidation: { model: claude-sonnet-5-5, max_concurrent: 1 }
+llm_ops:
+  retain: { max_concurrent: 2 }
+  consolidation: { max_concurrent: 1 }
+# Секретное окружение API (имя → значение) → Secret hindsight-api.
+# Общий механизм для всего, что нельзя держать в манифесте: ключи per-op
+# провайдеров, CLAUDE_CODE_OAUTH_TOKEN для провайдера claude-code и т.п.
+# Смена значения перезапускает API. Пример:
+# Значения — в deploy/secrets.tpl.json, ключ llm_secret_env:
+#   "llm_secret_env": {"CLAUDE_CODE_OAUTH_TOKEN": "{{ op://Gistrec Cloud/hindsight/claude_oauth_token }}"}
+
+# Модели запечены в образ (docker/hindsight-api/models.txt, выбор — по RU/EN-эвалу).
+# Смена эмбеддинга после первой записи = `hindsight-admin reembed`, поэтому
+# модель выбирается до деплоя.
+embeddings_onnx:
+  model_path: /models/embed/onnx/model.onnx
+  tokenizer_path: /models/embed
+  # hidden_size в config.json hs-embed-1
+  dimensions: 384
+  pooling: mean
+  # hs-embed-1 обучен без префиксов. Пустая строка доходит до пода как пустая
+  # переменная, и Hindsight берёт её, а не свои "query: "/"passage: ":
+  # os.getenv(name, default) возвращает "" (config.py:3654-3659, 5426-5428).
+  query_prefix: ""
+  passage_prefix: ""
+reranker_onnx:
+  model_path: /models/rerank/onnx/model_quint8_avx2.onnx
+  tokenizer_path: /models/rerank
+  threads: 2
+  max_candidates: 50
+
+# Не чаще раза в 6 ч на mental model: защита от runaway refresh (issue #6471).
+# Дефолт Hindsight 0 — без ограничения.
+mm_min_refresh_interval: 21600
+
+# Прочее несекретное окружение API поверх базового (admission, лимиты и т.п.);
+# побеждает и базовое, и llm_ops.
+api_extra_env: {}
+
+# ── Бэкап: pg_dump -Fc внутри пода → age → rclone в свой storage Gcore ──
+backup_enabled: true
+backup_dir: /var/backups/hindsight
+backup_retention_days: 7
+# Вне окна ежедневного ребута хоста (cron владельца, 04:15–04:20).
+backup_hour: 2
+backup_minute: 40
+backup_offsite_enabled: true
+backup_s3_endpoint: "https://s-ed1.cloud.gcore.lu"
+backup_s3_region: s-ed1
+backup_s3_bucket: hindsight-backup
+# Каталог в бакете: <host>/. Ключи S3 и получатель age — в 1Password.

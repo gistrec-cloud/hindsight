@@ -1,0 +1,2 @@
+# Для --dry-run в CI: образ API ещё может быть не собран, digest — заглушка.
+api_image: "ghcr.io/gistrec-cloud/hindsight-api-onnx:1.3.1-fixture@sha256:0000000000000000000000000000000000000000000000000000000000000000"

@@ -1,0 +1,51 @@
+#!/usr/bin/env bash
+# {{ generated_by }}
+# Ночной дамп Hindsight: pg_dump -Fc внутри пода Postgres (версия клиента = версия
+# сервера), проверка оглавления pg_restore -l, затем age и выгрузка офсайт.
+# Пароль берётся из окружения контейнера и в список процессов хоста не попадает.
+# Дамп пишется в .partial и переименовывается только после проверки: оборванный
+# pg_dump иначе оставил бы правдоподобный, но неполный файл.
+set -euo pipefail
+
+BACKUP_DIR="{{ backup_dir }}"
+RETENTION={{ backup_retention_days }}
+STAMP="$(date +%Y%m%d-%H%M%S)"
+KUBECTL=(/usr/local/bin/k3s kubectl -n {{ namespace }})
+POD=hindsight-postgres-0
+DB={{ postgres_db | quote }}
+
+mkdir -p "$BACKUP_DIR"
+tmp="$BACKUP_DIR/hindsight-$STAMP.dump.partial"
+final="${tmp%.partial}"
+
+# Одинарные кавычки намеренно: $POSTGRES_PASSWORD раскрывается внутри пода.
+# shellcheck disable=SC2016
+if ! "${KUBECTL[@]}" exec "$POD" -c postgres -- sh -c \
+    'PGPASSWORD="$POSTGRES_PASSWORD" exec pg_dump -h 127.0.0.1 -U postgres -Fc -d "$1"' sh "$DB" > "$tmp"; then
+  echo "FAIL: pg_dump of $DB failed" >&2
+  rm -f "$tmp"
+  exit 1
+fi
+
+if ! "${KUBECTL[@]}" exec -i "$POD" -c postgres -- pg_restore -l < "$tmp" > /dev/null; then
+  echo "FAIL: pg_restore -l rejects $(basename "$tmp")" >&2
+  rm -f "$tmp"
+  exit 1
+fi
+mv "$tmp" "$final"
+{% if backup_offsite_enabled %}
+
+# Офсайт: приватная identity age только в 1Password. --s3-no-check-bucket:
+# без него Gcore отвечает InvalidLocationConstraint на проверку бакета.
+enc="$final.age"
+trap 'rm -f "$enc"' EXIT
+age -r "$AGE_RECIPIENT" -o "$enc" "$final"
+rclone --s3-no-check-bucket copyto "$enc" "offsite:$S3_BUCKET/{{ backup_s3_prefix }}$(basename "$enc")"
+{% endif %}
+
+# Ротация локальных копий; осиротевшие .partial (скрипт убит) — через сутки.
+find "$BACKUP_DIR" -maxdepth 1 -name 'hindsight-*.dump' -type f -mtime +"$RETENTION" -delete
+find "$BACKUP_DIR" -maxdepth 1 -name 'hindsight-*.dump.partial' -type f -mtime +0 -delete
+
+# Маркер свежести (netdata filecheck hindsight_backup): только после чистого прогона.
+touch "$BACKUP_DIR/.last-success"

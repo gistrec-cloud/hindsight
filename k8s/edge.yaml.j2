@@ -1,0 +1,324 @@
+{# Включается в конец hindsight.yaml.j2 (тот же файл auto-deploy). #}
+{% from 'macros.j2' import pod_hardening, container_hardening %}
+{% set labels = {'app.kubernetes.io/part-of': 'hindsight'} %}
+{% set api_host = api_hostname %}
+{% set ui_host = ui_hostname %}
+{% set acme_env = 'staging' if acme_staging else 'production' %}
+{% set acme_server = 'https://acme-staging-v02.api.letsencrypt.org/directory' if acme_staging
+   else 'https://acme-v02.api.letsencrypt.org/directory' %}
+{% set cert_dir = '/certs/' ~ acme_env ~ '/certificates' %}
+{% set edge_nginx_conf %}
+# nginx edge Hindsight: TLS, клиентские токены, лимиты. Рендерит deploy/render.py.
+worker_processes 2;
+pid /tmp/nginx.pid;
+error_log /dev/stderr warn;
+
+events {
+    worker_connections 1024;
+}
+
+http {
+    include /etc/nginx/mime.types;
+    default_type application/octet-stream;
+    server_tokens off;
+    keepalive_timeout 65;
+    client_body_temp_path /tmp/client_body;
+    proxy_temp_path /tmp/proxy;
+    fastcgi_temp_path /tmp/fastcgi;
+    uwsgi_temp_path /tmp/uwsgi;
+    scgi_temp_path /tmp/scgi;
+
+    # Клиентский bearer → имя клиента; пустое имя = 401. В API уходит общий
+    # tenant-ключ (upstream-auth.conf), клиентам он не выдаётся.
+    map $http_authorization $hindsight_client {
+        default "";
+        include /etc/nginx/secret/clients.map;
+    }
+
+    # Имя клиента (или пользователь basic-auth UI) вместо токена: токен в лог не пишется.
+    log_format hindsight '$remote_addr $hindsight_client$remote_user [$time_local] "$request" '
+                         '$status $body_bytes_sent $request_time $upstream_response_time';
+    access_log /dev/stdout hindsight;
+
+    limit_req_zone $binary_remote_addr zone=hindsight:1m rate={{ edge_rate }};
+    limit_req_zone $binary_remote_addr zone=hindsight_ui_login:1m rate=5r/m;
+    limit_conn_zone $binary_remote_addr zone=hindsight_conn:1m;
+    limit_req_status 429;
+    limit_conn_status 429;
+
+    ssl_protocols TLSv1.2 TLSv1.3;
+    ssl_session_cache shared:SSL:2m;
+    ssl_session_timeout 1d;
+    ssl_session_tickets off;
+
+    upstream hindsight_api {
+        server hindsight-api:8888;
+        keepalive 8;
+    }
+    upstream hindsight_cp {
+        server hindsight-cp:9999;
+        keepalive 4;
+    }
+
+    # :80 — только ACME-challenge и редирект на https для своих имён; проба kubelet.
+    server {
+        listen 8080 default_server;
+        server_name _;
+        location = /healthz {
+            access_log off;
+            return 200 "ok\n";
+        }
+        location / {
+            return 444;
+        }
+    }
+    server {
+        listen 8080;
+        server_name {{ api_host }} {{ ui_host }};
+        location ^~ /.well-known/acme-challenge/ {
+            root /acme;
+            default_type text/plain;
+        }
+        location / {
+            return 301 https://$host$request_uri;
+        }
+    }
+
+    # Чужой SNI или без SNI — обрыв рукопожатия, сертификат не показывается.
+    server {
+        listen 8443 ssl default_server;
+        ssl_reject_handshake on;
+    }
+
+    # Сертификат читается из файла на каждом рукопожатии (путь с переменной):
+    # nginx стартует без сертификата, а продление lego подхватывается без reload.
+    # Имя файла = SNI, но сервер выбран точным server_name, так что подставить
+    # туда произвольный путь нельзя.
+    server {
+        listen 8443 ssl;
+        http2 on;
+        server_name {{ api_host }};
+        ssl_certificate {{ cert_dir }}/$ssl_server_name.crt;
+        ssl_certificate_key {{ cert_dir }}/$ssl_server_name.key;
+
+        add_header Strict-Transport-Security "max-age=31536000" always;
+        add_header X-Content-Type-Options "nosniff" always;
+
+        client_max_body_size {{ edge_max_body }};
+        limit_req zone=hindsight burst={{ edge_burst }} nodelay;
+        limit_conn hindsight_conn {{ edge_conn_limit }};
+
+        location ~ ^/(metrics|docs|redoc|openapi\.json)(/|$) {
+            return 404;
+        }
+
+        # MCP (streamable HTTP): ответы потоком — без буферов, долгие соединения.
+        location /mcp/ {
+            if ($hindsight_client = "") {
+                return 401;
+            }
+            proxy_pass http://hindsight_api;
+            include /etc/edge/proxy.conf;
+            include /etc/nginx/secret/upstream-auth.conf;
+            proxy_buffering off;
+            proxy_request_buffering off;
+            proxy_read_timeout 1h;
+        }
+
+        location / {
+            if ($hindsight_client = "") {
+                return 401;
+            }
+            proxy_pass http://hindsight_api;
+            include /etc/edge/proxy.conf;
+            include /etc/nginx/secret/upstream-auth.conf;
+            # reflect и синхронный retain идут через LLM: десятки секунд — норма.
+            proxy_read_timeout 300s;
+        }
+    }
+
+    # UI: basic-auth, затем вход по ключу CP на странице UI.
+    server {
+        listen 8443 ssl;
+        http2 on;
+        server_name {{ ui_host }};
+        ssl_certificate {{ cert_dir }}/$ssl_server_name.crt;
+        ssl_certificate_key {{ cert_dir }}/$ssl_server_name.key;
+
+        add_header Strict-Transport-Security "max-age=31536000" always;
+        add_header X-Content-Type-Options "nosniff" always;
+        add_header X-Frame-Options "SAMEORIGIN" always;
+        add_header Referrer-Policy "strict-origin-when-cross-origin" always;
+
+        client_max_body_size {{ edge_max_body }};
+        limit_req zone=hindsight burst={{ edge_burst }} nodelay;
+        limit_conn hindsight_conn {{ edge_conn_limit }};
+
+        auth_basic "Hindsight";
+        auth_basic_user_file /etc/nginx/secret/htpasswd;
+
+        # Проба парента netdata: только статус CP, без данных и без пароля.
+        location = /api/health {
+            auth_basic off;
+            proxy_pass http://hindsight_cp;
+            include /etc/edge/proxy.conf;
+        }
+
+        # Перебор ключа CP: 5 попыток в минуту с адреса.
+        location = /api/auth/login {
+            limit_req zone=hindsight_ui_login burst=5 nodelay;
+            proxy_pass http://hindsight_cp;
+            include /etc/edge/proxy.conf;
+            proxy_set_header Authorization "";
+        }
+
+        location / {
+            proxy_pass http://hindsight_cp;
+            include /etc/edge/proxy.conf;
+            # Пароль basic-auth в CP не передаём.
+            proxy_set_header Authorization "";
+            # reflect из UI ждёт ответа LLM.
+            proxy_read_timeout 300s;
+        }
+    }
+}
+{% endset %}
+{% set edge_proxy_conf %}
+proxy_http_version 1.1;
+proxy_set_header Connection "";
+proxy_set_header Host $host;
+proxy_set_header X-Real-IP $remote_addr;
+proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+proxy_set_header X-Forwarded-Proto https;
+{% endset %}
+{% set edge_lego_sh %}
+#!/bin/sh
+# Выпуск и продление сертификатов edge: HTTP-01 через webroot, который отдаёт
+# nginx этого же пода. `lego run` сам решает, выпускать, продлевать или ничего
+# не делать. Нет DNS или :80 недоступен — повтор через 20 минут (лимит LE на
+# неудачные проверки — 5 в час на имя).
+set -u
+while :; do
+  ok=1
+  for d in {{ api_host }} {{ ui_host }}; do
+    lego run --accept-tos --email "$ACME_EMAIL" --server "$ACME_SERVER" --path "$LEGO_PATH" \
+      --http --http.webroot /acme -d "$d" || ok=0
+  done
+  if [ "$ok" = 1 ]; then sleep 43200; else sleep 1200; fi
+done
+{% endset %}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: hindsight-edge
+  namespace: {{ namespace }}
+data:
+  nginx.conf: {{ edge_nginx_conf | to_json }}
+  proxy.conf: {{ edge_proxy_conf | to_json }}
+  lego.sh: {{ edge_lego_sh | to_json }}
+---
+# Сертификаты и аккаунт ACME переживают ребут и пересоздание пода: без тома
+# каждый старт был бы новым выпуском и упёрся бы в лимиты LE.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: hindsight-edge-certs
+  namespace: {{ namespace }}
+spec:
+  storageClassName: hindsight-local-retain
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: {{ edge_cert_storage }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: hindsight-edge
+  namespace: {{ namespace }}
+  labels: {{ labels | combine({'app.kubernetes.io/name': 'hindsight-edge'}) | to_json }}
+spec:
+  replicas: 1
+  # hostPort 80/443 не даёт двум подам сосуществовать.
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: hindsight-edge
+  template:
+    metadata:
+      labels: {{ labels | combine({'app.kubernetes.io/name': 'hindsight-edge'}) | to_json }}
+      annotations:
+        hindsight.gistrec.cloud/checksum: {{ secret_checksums['hindsight-edge'] | to_json }}
+        hindsight.gistrec.cloud/config: {{ (edge_nginx_conf ~ edge_proxy_conf ~ edge_lego_sh) | hash('sha256') | to_json }}
+    spec:
+      # 101 — пользователь nginx в образе; lego под тем же UID, поэтому ключ
+      # сертификата (0600) nginx читает без root и без общих групп.
+      {{ pod_hardening(101) }}
+      terminationGracePeriodSeconds: 30
+      containers:
+        - name: nginx
+          image: {{ edge_image | to_json }}
+          # Без docker-entrypoint.sh: его скрипты правят conf.d, который не используется.
+          command: [nginx, -c, /etc/edge/nginx.conf, -g, "daemon off;"]
+          ports:
+            - name: http
+              containerPort: 8080
+              hostIP: {{ edge_ip | to_json }}
+              hostPort: 80
+            - name: https
+              containerPort: 8443
+              hostIP: {{ edge_ip | to_json }}
+              hostPort: 443
+          readinessProbe:
+            httpGet: { path: /healthz, port: http }
+            periodSeconds: 10
+            timeoutSeconds: 3
+          livenessProbe:
+            httpGet: { path: /healthz, port: http }
+            initialDelaySeconds: 10
+            periodSeconds: 20
+            timeoutSeconds: 3
+            failureThreshold: 3
+          resources: {{ edge_resources | to_json }}
+          {{ container_hardening() }}
+          volumeMounts:
+            - { name: config, mountPath: /etc/edge, readOnly: true }
+            - { name: secret, mountPath: /etc/nginx/secret, readOnly: true }
+            - { name: certs, mountPath: /certs, readOnly: true }
+            - { name: acme, mountPath: /acme, readOnly: true }
+            - { name: tmp, mountPath: /tmp }
+        - name: lego
+          image: {{ lego_image | to_json }}
+          command: [/bin/sh, /etc/edge/lego.sh]
+          env:
+            - { name: ACME_EMAIL, value: {{ acme_email | to_json }} }
+            - { name: ACME_SERVER, value: {{ acme_server | to_json }} }
+            - { name: LEGO_PATH, value: {{ ('/certs/' ~ acme_env) | to_json }} }
+            - { name: HOME, value: /tmp }
+          resources: {{ lego_resources | to_json }}
+          {{ container_hardening() }}
+          volumeMounts:
+            - { name: config, mountPath: /etc/edge, readOnly: true }
+            - { name: certs, mountPath: /certs }
+            - { name: acme, mountPath: /acme }
+            - { name: tmp, mountPath: /tmp }
+      volumes:
+        - name: config
+          configMap:
+            name: hindsight-edge
+        - name: secret
+          secret:
+            secretName: hindsight-edge
+            # Владелец файлов — root, nginx читает их как «прочие»; наружу пода не видны.
+            defaultMode: 0444
+        - name: certs
+          persistentVolumeClaim:
+            claimName: hindsight-edge-certs
+        - name: acme
+          emptyDir:
+            sizeLimit: 1Mi
+        - name: tmp
+          emptyDir:
+            sizeLimit: 64Mi
