@@ -2,12 +2,16 @@
 # Заводит в 1Password записи, которые читает deploy/deploy.sh (ссылки — в
 # deploy/secrets.tpl.json). Существующие записи не трогает: сообщает «уже есть».
 #
-#   deploy/init-1password.sh                 hindsight, hindsight-clients и age-ключ бэкапа
+#   deploy/init-1password.sh --ui-user gistrec --acme-email EMAIL --llm-key-ref op://…
+#                                            hindsight, hindsight-clients и age-ключ бэкапа
 #   deploy/init-1password.sh --s3 ~/Projects/infra
 #                                            hindsight-backup-s3 из terraform output infra
 #
-# Что спрашивает: ключ LLM (ввод скрыт), email для Let's Encrypt и пароль UI
-# (его спрашивает htpasswd -nB). Остальные ключи генерирует `openssl rand -hex 32`.
+# Ключ LLM берётся из другой записи 1P (`--llm-key-ref`, `op read` в pipe) или
+# спрашивается со скрытым вводом; email — флагом или вопросом. Пароль UI
+# генерируется и хранится в поле ui_password записи hindsight, bcrypt-строку
+# делает `htpasswd -niB` с паролем на stdin; `--ask-ui-password` — ввести самому.
+# Остальные ключи генерирует `openssl rand -hex 32`.
 # Значения не печатаются и не попадают в аргументы команд: JSON записи собирается
 # из stdin и уходит в `op item create -` через pipe, identity age — через stdin
 # `op document create -`; временный файл identity — 0600 и удаляется по trap.
@@ -22,18 +26,27 @@ usage() {
   sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//'
   cat <<'EOF'
 Флаги:
-  --ui-user NAME   пользователь basic-auth UI (по умолчанию $USER)
-  --s3 INFRA_DIR   только запись hindsight-backup-s3 из INFRA_DIR/terraform/gcore
-  -h, --help       эта справка
+  --ui-user NAME        пользователь basic-auth UI (по умолчанию $USER)
+  --acme-email EMAIL    email аккаунта Let's Encrypt (иначе вопрос)
+  --llm-key-ref REF     ссылка op://… на ключ LLM (иначе вопрос со скрытым вводом)
+  --ask-ui-password     спросить пароль UI (htpasswd -nB), а не генерировать
+  --s3 INFRA_DIR        только запись hindsight-backup-s3 из INFRA_DIR/terraform/gcore
+  -h, --help            эта справка
 EOF
 }
 
 ui_user="${USER:-admin}"
 infra=""
+acme_email=""
+llm_ref=""
+ask_ui=0
 while (($#)); do
   case "$1" in
     --ui-user) ui_user="${2:?--ui-user NAME}"; shift ;;
     --s3) infra="${2:?--s3 INFRA_DIR}"; shift ;;
+    --acme-email) acme_email="${2:?--acme-email EMAIL}"; shift ;;
+    --llm-key-ref) llm_ref="${2:?--llm-key-ref op://…}"; shift ;;
+    --ask-ui-password) ask_ui=1 ;;
     -h | --help) usage; exit 0 ;;
     *) echo "неизвестный аргумент: $1" >&2; usage >&2; exit 2 ;;
   esac
@@ -126,6 +139,32 @@ fi
 command -v htpasswd >/dev/null || die "нет htpasswd (на macOS: /usr/sbin/htpasswd)"
 command -v age-keygen >/dev/null || die "нет age-keygen: brew install age"
 
+# Сначала все ответы и ключ LLM: отказ на них не должен оставить документ age
+# без записи hindsight.
+if [[ -n "$llm_ref" ]]; then
+  [[ "$llm_ref" == op://* ]] || die "--llm-key-ref: нужна ссылка op://<vault>/<запись>/<поле>"
+  llm_key="$(op read "$llm_ref")" || die "не прочитать $llm_ref"
+else
+  read -rsp "Ключ LLM API (ввод скрыт): " llm_key <&3 || true
+  echo >&2
+fi
+[[ -n "$llm_key" ]] || die "пустой ключ LLM"
+if [[ -z "$acme_email" ]]; then
+  read -rp "Email для Let's Encrypt: " acme_email <&3 || true
+fi
+[[ "$acme_email" == *@* ]] || die "это не email"
+ui_password=""
+if ((ask_ui)); then
+  log "пароль basic-auth UI для «${ui_user}» (спрашивает htpasswd)"
+  htline="$(htpasswd -nB "$ui_user" <&3)"
+else
+  # Без /+= : пароль вводят руками в браузере.
+  ui_password="$(openssl rand -base64 24 | tr -d '/+=\n')"
+  htline="$(printf '%s\n' "$ui_password" | htpasswd -niB "$ui_user")"
+fi
+htline="${htline%%$'\n'*}"
+[[ "$htline" == "$ui_user":* ]] || die "htpasswd не вернул строку"
+
 # age: identity только во временном файле и в 1P; получатель — из identity.
 if exists "$AGE_DOC"; then
   log "«${AGE_DOC}» уже есть: получатель берётся из него"
@@ -139,16 +178,6 @@ fi
 recipient="$(age-keygen -y "$work/age.key")"
 rm -f -- "$work/age.key"
 
-read -rsp "Ключ LLM API (ввод скрыт): " llm_key <&3
-echo >&2
-[[ -n "$llm_key" ]] || die "пустой ключ LLM"
-read -rp "Email для Let's Encrypt: " acme_email <&3
-[[ "$acme_email" == *@* ]] || die "это не email"
-log "пароль basic-auth UI для «${ui_user}» (спрашивает htpasswd)"
-htline="$(htpasswd -nB "$ui_user" <&3)"
-htline="${htline%%$'\n'*}"
-[[ "$htline" == "$ui_user":* ]] || die "htpasswd не вернул строку"
-
 lines=""
 while read -r name; do
   case "$name" in
@@ -161,6 +190,8 @@ while read -r name; do
   esac
   lines+="$(printf '%s\t%s' "$name" "$value")"$'\n'
 done < <(fields_of "$title")
+# Пароль UI deploy.sh не нужен (ему хватает bcrypt-строки), но человеку — да.
+[[ -z "$ui_password" ]] || lines+="$(printf 'ui_password\t%s' "$ui_password")"$'\n'
 printf '%s' "$lines" | create "$title"
 
 log "дальше: deploy/init-1password.sh --s3 <путь к infra> (после terraform apply storage)"

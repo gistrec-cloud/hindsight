@@ -40,15 +40,21 @@ ssh germany-02 sudo k3s kubectl -n hindsight …
 `deploy/init-1password.sh`:
 
 ```bash
-deploy/init-1password.sh --ui-user <user>   # hindsight, hindsight-clients, документ с identity age
-deploy/init-1password.sh --s3 <путь к infra> # hindsight-backup-s3 (после terraform apply storage)
+# hindsight, hindsight-clients, документ с identity age
+deploy/init-1password.sh --ui-user <user> --acme-email <email> --llm-key-ref 'op://<vault>/<запись>/<поле>'
+# hindsight-backup-s3 (после terraform apply storage)
+deploy/init-1password.sh --s3 <путь к infra>
 ```
 
 Что делает скрипт:
 
 - генерирует ключи и токены клиентов (`openssl rand -hex 32`);
-- спрашивает ключ LLM (ввод скрыт) и email для Let's Encrypt; пароль UI
-  спрашивает `htpasswd -nB`;
+- ключ LLM берёт из другой записи 1P по `--llm-key-ref` (`op read` в pipe), а
+  без флага спрашивает со скрытым вводом; без флага и без терминала — ошибка;
+- email для Let's Encrypt берёт из `--acme-email` или спрашивает;
+- пароль UI генерирует (`openssl rand -base64 24` без `/+=`) и кладёт в поле
+  `ui_password`, bcrypt-строку делает `htpasswd -niB` с паролем на stdin; с
+  `--ask-ui-password` пароль спрашивает `htpasswd -nB`;
 - создаёт identity age (`age-keygen`, нужен `brew install age`), кладёт её в
   Document и записывает публичную часть в `backup_age_recipient`;
 - в режиме `--s3` берёт ключ storage из `terraform output` infra;
@@ -67,7 +73,8 @@ deploy/init-1password.sh --s3 <путь к infra> # hindsight-backup-s3 (пос�
 | | `db_password` | пароль роли `hindsight` в Postgres | `openssl rand -hex 32` |
 | | `pg_superuser_password` | пароль `postgres` (нужен initdb и дампу) | `openssl rand -hex 32` |
 | | `llm_api_key` | ключ Anthropic API, лучше с лимитом расходов | консоль Anthropic |
-| | `ui_htpasswd` | строка basic-auth UI `user:$2y$…` | `htpasswd -nB <user>` (пароль вводится интерактивно); сам пароль — отдельным полем для себя |
+| | `ui_htpasswd` | строка basic-auth UI `user:$2y$…` | `htpasswd -nB <user>` (пароль вводится интерактивно) |
+| | `ui_password` | пароль basic-auth UI для человека; `deploy.sh` его не читает | генерирует скрипт |
 | | `acme_email` | email аккаунта Let's Encrypt | |
 | | `backup_age_recipient` | публичный ключ age `age1…` | `age-keygen`, см. ниже |
 | `hindsight-backup-s3` | `access_key_id`, `secret_access_key` | ключ storage бэкапа | output terraform в infra: `s3_hindsight_backups_access_key` / `_secret_key` |
@@ -94,8 +101,8 @@ lego проверяет HTTP-01 по публичному имени. Без з�
 1. **Infra.** Storage бэкапа (terraform gcore), k3s с `nodeport-addresses`,
    DNS-записи `hindsight` и `hindsight-ui` на хост. Проверить через DoH:
    `curl -s 'https://dns.google/resolve?name=hindsight.gistrec.cloud&type=A'`.
-2. **1Password.** `deploy/init-1password.sh --ui-user <user>`, а после
-   apply storage ещё `deploy/init-1password.sh --s3 <путь к infra>`.
+2. **1Password.** `deploy/init-1password.sh --ui-user <user> --acme-email <email> --llm-key-ref op://…`,
+   а после apply storage ещё `deploy/init-1password.sh --s3 <путь к infra>`.
 3. **Образ.** Первую версию пакета `hindsight-api-onnx` опубликовал infra
    (до переноса сборки сюда). Поэтому пакет приватный и привязан к
    `gistrec-cloud/infra`, а в `api_image` сейчас закреплена именно та сборка
