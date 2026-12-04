@@ -36,8 +36,12 @@ ssh germany-02 sudo k3s kubectl -n hindsight …
 - в аргументы команд и в вывод значения не попадают;
 - на хост они уходят через stdin ssh.
 
-Все записи лежат в хранилище **Gistrec Cloud**. Заводит их
-`deploy/init-1password.sh`:
+Серверные секреты лежат в хранилище **Gistrec Cloud**. Токены клиентов
+(`hindsight-clients`) лежат в **Agent Access**: агенты (smoke-тесты, бенчмарки,
+MCP-конфиги) читают их read-only service account'ом без Touch ID. Заводит все
+записи `deploy/init-1password.sh`, ключ LLM он спрашивает со скрытым вводом
+(или берёт по `--llm-key-ref`). Записи создаются только после того, как
+собраны и проверены все входные данные:
 
 ```bash
 # hindsight, hindsight-clients, документ с identity age
@@ -78,7 +82,7 @@ deploy/init-1password.sh --s3 <путь к infra>
 | | `acme_email` | email аккаунта Let's Encrypt | |
 | | `backup_age_recipient` | публичный ключ age `age1…` | `age-keygen`, см. ниже |
 | `hindsight-backup-s3` | `access_key_id`, `secret_access_key` | ключ storage бэкапа | output terraform в infra: `s3_hindsight_backups_access_key` / `_secret_key` |
-| `hindsight-clients` | `omp-mac`, `claude-code`, `curl` | токены клиентов, имя поля = имя клиента | `openssl rand -hex 32` на каждого |
+| `hindsight-clients` (хранилище **Agent Access**) | `omp-mac`, `claude-code`, `curl`, `agent` | токены клиентов, имя поля = имя клиента; агенты читают их read-only service account'ом (`agent-secret`, [clients.md](clients.md#токены)) | `openssl rand -hex 32` на каждого |
 | `hindsight-backup age identity` (Document) | | приватный ключ age; `deploy.sh` его не читает | файл `age-keygen` целиком |
 
 Правила для ручной правки:
@@ -136,7 +140,7 @@ lego проверяет HTTP-01 по публичному имени. Без з�
 
 ```bash
 curl -s -o /dev/null -w '%{http_code}\n' https://hindsight.gistrec.cloud/health   # 401: токена нет
-printf 'header = "Authorization: Bearer %s"\n' "$(security find-generic-password -a "$USER" -s hindsight-curl -w)" |
+printf 'header = "Authorization: Bearer %s"\n' "$(~/Projects/agent-guard/agent-access/agent-secret 'op://Agent Access/hindsight-clients/curl')" |
   curl -s -o /dev/null -w '%{http_code}\n' --config - https://hindsight.gistrec.cloud/health   # 200 (503: Postgres недоступен)
 curl -s -o /dev/null -w '%{http_code}\n' https://hindsight.gistrec.cloud/metrics  # 404
 curl -s -o /dev/null -w '%{http_code}\n' https://hindsight-ui.gistrec.cloud/      # 401: basic-auth

@@ -5,8 +5,9 @@
 - API и MCP доступны по `https://hindsight.gistrec.cloud`. Авторизация на
   edge: строго `Authorization: Bearer <токен>`, с заглавной `B` и одним
   пробелом.
-- У каждого клиента свой токен (запись `hindsight-clients` в 1Password,
-  [operations.md](operations.md#секреты-1password)). Edge узнаёт клиента по
+- У каждого клиента свой токен: запись `hindsight-clients` в хранилище 1Password
+  «Agent Access», поле = имя клиента
+  ([operations.md](operations.md#секреты-1password)). Edge узнаёт клиента по
   токену и передаёт в API общий ключ.
 - Неизвестный токен получает 401 без похода в API.
 - Права у всех клиентов одинаковые: полный доступ ко всем банкам. Так устроен
@@ -23,21 +24,27 @@
 
 ## Токены
 
+Токены лежат в «Agent Access», откуда агенты читают их read-only service
+account'ом без Touch ID. Это делают два скрипта пользователя (в
+`~/Projects/agent-guard/agent-access/`, токен service account — в Keychain):
+
+- `agent-secret 'op://Agent Access/hindsight-clients/<клиент>'` печатает один
+  токен в stdout. Им пользуются `!`-значения конфигов omp и `headersHelper`
+  Claude Code;
+- `agent-op-run <команда> …` запускает MCP-сервер с `op://`-ссылками в
+  окружении, раскрытыми из «Agent Access».
+
 Токен нельзя передавать в аргументах команд: он виден в `ps`, в истории шелла
 и в `claude mcp list`. Его нельзя класть в репозиторий и в общее окружение
 шелла. omp читает `HINDSIGHT_API_TOKEN` из окружения, и токен другого клиента
 под этим именем подменил бы токен omp.
 
-| Клиент | Keychain service | Как клиент получает токен |
+| Клиент | Ссылка | Как клиент получает токен |
 |---|---|---|
-| `omp-mac` | `hindsight-omp-mac` | `HINDSIGHT_API_TOKEN` в `~/.omp/agent/.env` (chmod 600) |
-| `claude-code` | `hindsight-claude-code` | MCP: `headersHelper`; плагин: `apiToken` в `~/.hindsight/coding-agent.json` (chmod 600) |
-| `curl` | `hindsight-curl` | `HS_TOKEN` только в текущем шелле, функция `hs` ниже |
-
-```bash
-# -w последним без значения: значение вводится интерактивно
-security add-generic-password -a "$USER" -s hindsight-omp-mac -w
-```
+| `omp-mac` | `op://Agent Access/hindsight-clients/omp-mac` | `HINDSIGHT_API_TOKEN` в `~/.omp/agent/.env` (chmod 600); в MCP-конфиге omp — значение `!<…>/agent-secret '<ссылка>'` |
+| `claude-code` | `op://Agent Access/hindsight-clients/claude-code` | MCP: `headersHelper` через `agent-secret`; плагин: `apiToken` в `~/.hindsight/coding-agent.json` (chmod 600) |
+| `curl` | `op://Agent Access/hindsight-clients/curl` | `HS_TOKEN` только в текущем шелле, функция `hs` ниже |
+| `agent` | `op://Agent Access/hindsight-clients/agent` | smoke-тесты и бенчмарки агентов: `agent-secret` или `agent-op-run` в момент запуска |
 
 ## omp
 
@@ -62,10 +69,15 @@ security add-generic-password -a "$USER" -s hindsight-omp-mac -w
 `~/.omp/agent/.env` (chmod 600):
 
 ```dotenv
-HINDSIGHT_API_TOKEN=<токен клиента omp-mac>
+HINDSIGHT_API_TOKEN=<токен клиента omp-mac: agent-secret 'op://Agent Access/hindsight-clients/omp-mac'>
 ```
 
-Здесь не должно быть `HINDSIGHT_API_URL`, `HINDSIGHT_BANK_ID` и
+Если omp подключает Hindsight как MCP-сервер, токен не нужно хранить в файле:
+значение заголовка задаётся командой
+`"!/Users/<user>/Projects/agent-guard/agent-access/agent-secret 'op://Agent Access/hindsight-clients/omp-mac'"`,
+и omp выполняет её при подключении.
+
+В `.env` не должно быть `HINDSIGHT_API_URL`, `HINDSIGHT_BANK_ID` и
 `HINDSIGHT_SCOPING`. Переменная окружения перекрывает `config.yml`, и все
 репозитории разом уехали бы на один URL и банк.
 
@@ -146,13 +158,14 @@ Hindsight отдаёт MCP по Streamable HTTP на `/mcp/<bank>/`, по одн
 подключение. Токен лучше отдавать через `headersHelper`: тогда он не лежит ни в
 одном файле.
 
-Скрипт хранится вне репозиториев, chmod 700:
+Скрипт хранится рядом с `agent-secret` в `~/Projects/agent-guard/agent-access/`,
+chmod 700:
 
 ```sh
 #!/bin/sh
 # headersHelper для MCP Hindsight: JSON с заголовками в stdout
 set -eu
-token=$(security find-generic-password -a "$USER" -s hindsight-claude-code -w)
+token=$("$(dirname "$0")/agent-secret" 'op://Agent Access/hindsight-clients/claude-code')
 printf '{"Authorization":"Bearer %s"}\n' "$token"
 ```
 
@@ -222,7 +235,7 @@ npx @vectorize-io/hindsight-coding-agents install claude-code \
 
 ```bash
 export HS=https://hindsight.gistrec.cloud
-HS_TOKEN="$(security find-generic-password -a "$USER" -s hindsight-curl -w)"
+HS_TOKEN="$(~/Projects/agent-guard/agent-access/agent-secret 'op://Agent Access/hindsight-clients/curl')"
 hs() {
   local m=$1 p=$2; shift 2
   printf 'header = "Authorization: Bearer %s"\n' "$HS_TOKEN" |
