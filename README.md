@@ -56,9 +56,14 @@ deploy/deploy.sh
 ```
 
 Образ API публикует `.github/workflows/image.yml` в
-`ghcr.io/gistrec-cloud/hindsight-api-onnx`. Первый опубликованный пакет в ghcr
-всегда приватный, поэтому **один раз вручную**: Package settings → Change
-visibility → Public. Иначе k3s не скачает образ без imagePullSecret.
+`ghcr.io/gistrec-cloud/hindsight-api-onnx`. Первую версию пакета опубликовал
+infra, поэтому он приватный и привязан к `gistrec-cloud/infra`. До первой сборки
+отсюда **один раз вручную** в Package settings: в Manage Actions access дать
+`gistrec-cloud/hindsight` роль Write и переключить видимость в Public (иначе k3s
+не скачает образ без imagePullSecret). После первой сборки здесь в `api_image`
+вписывается новый digest.
+
+Записи 1Password, которые читает деплой, заводит `deploy/init-1password.sh`.
 
 Первый деплой (1Password, образ, DNS, staging-сертификаты) описан в
 [docs/operations.md](docs/operations.md#первый-деплой). Подключение клиентов

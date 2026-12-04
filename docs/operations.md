@@ -36,7 +36,29 @@ ssh germany-02 sudo k3s kubectl -n hindsight …
 - в аргументы команд и в вывод значения не попадают;
 - на хост они уходят через stdin ssh.
 
-Все записи лежат в хранилище **Gistrec Cloud**.
+Все записи лежат в хранилище **Gistrec Cloud**. Заводит их
+`deploy/init-1password.sh`:
+
+```bash
+deploy/init-1password.sh --ui-user <user>   # hindsight, hindsight-clients, документ с identity age
+deploy/init-1password.sh --s3 <путь к infra> # hindsight-backup-s3 (после terraform apply storage)
+```
+
+Что делает скрипт:
+
+- генерирует ключи и токены клиентов (`openssl rand -hex 32`);
+- спрашивает ключ LLM (ввод скрыт) и email для Let's Encrypt; пароль UI
+  спрашивает `htpasswd -nB`;
+- создаёт identity age (`age-keygen`, нужен `brew install age`), кладёт её в
+  Document и записывает публичную часть в `backup_age_recipient`;
+- в режиме `--s3` берёт ключ storage из `terraform output` infra;
+- список полей берёт из `deploy/secrets.tpl.json`, существующие записи не
+  трогает (сообщает «уже есть»);
+- значения не печатает и не передаёт в аргументах: JSON записи и identity
+  уходят в `op` через stdin, временная identity лежит в каталоге 0600 и
+  удаляется при выходе.
+
+Справка по полям (что скрипт заводит и как получить значение вручную):
 
 | Запись | Поле | Что | Как получить |
 |---|---|---|---|
@@ -52,7 +74,7 @@ ssh germany-02 sudo k3s kubectl -n hindsight …
 | `hindsight-clients` | `omp-mac`, `claude-code`, `curl` | токены клиентов, имя поля = имя клиента | `openssl rand -hex 32` на каждого |
 | `hindsight-backup age identity` (Document) | | приватный ключ age; `deploy.sh` его не читает | файл `age-keygen` целиком |
 
-Правила:
+Правила для ручной правки:
 
 - Значения вставляют в приложении 1Password, а не через `op item create` с
   аргументами (аргументы видны в `ps` и истории шелла).
@@ -72,35 +94,35 @@ lego проверяет HTTP-01 по публичному имени. Без з�
 1. **Infra.** Storage бэкапа (terraform gcore), k3s с `nodeport-addresses`,
    DNS-записи `hindsight` и `hindsight-ui` на хост. Проверить через DoH:
    `curl -s 'https://dns.google/resolve?name=hindsight.gistrec.cloud&type=A'`.
-2. **age.**
-   1. `age-keygen -o hindsight-backup.key`.
-   2. Публичную часть положить в поле `backup_age_recipient`, файл целиком в
-      Document `hindsight-backup age identity`.
-   3. Локальную копию удалить.
-3. **1Password.** Создать записи по таблице выше.
-4. **Образ.**
-   1. Merge в main запускает `image.yml`. Он публикует образ и пишет в итог
-      прогона строку `api_image` с digest.
-   2. Вписать её в `deploy/config.yaml` отдельным PR.
-   3. **Один раз сделать пакет публичным:** github.com/orgs/gistrec-cloud/packages →
-      `hindsight-api-onnx` → Package settings → Change visibility → Public.
-      Первый опубликованный пакет в ghcr всегда приватный, а без этого шага
-      k3s нужен imagePullSecret.
-5. **Диск.** Свободного места на хосте должно быть заведомо больше 15% (порог
+2. **1Password.** `deploy/init-1password.sh --ui-user <user>`, а после
+   apply storage ещё `deploy/init-1password.sh --s3 <путь к infra>`.
+3. **Образ.** Первую версию пакета `hindsight-api-onnx` опубликовал infra
+   (до переноса сборки сюда). Поэтому пакет приватный и привязан к
+   `gistrec-cloud/infra`, а в `api_image` сейчас закреплена именно та сборка
+   (тот же Dockerfile).
+   1. **До первой сборки из этого репо, один раз:**
+      github.com/orgs/gistrec-cloud/packages → `hindsight-api-onnx` → Package
+      settings.
+      - Manage Actions access: добавить `gistrec-cloud/hindsight` с ролью
+        Write, иначе `image.yml` не сможет публиковать.
+      - Change visibility → Public, иначе k3s нужен imagePullSecret.
+   2. После первой сборки здесь (merge в main запускает `image.yml`) взять
+      digest из итога прогона и вписать в `api_image` отдельным PR.
+4. **Диск.** Свободного места на хосте должно быть заведомо больше 15% (порог
    выселения образов kubelet) плюс ~5 ГБ.
-6. **Деплой.** `acme_staging: true` (стоит в `config.yaml`).
+5. **Деплой.** `acme_staging: true` (стоит в `config.yaml`).
    1. Запустить `deploy/deploy.sh`.
    2. Скрипт ждёт rollout. Первый старт с пуллом образов и всеми миграциями
       занимает до 15 минут.
    3. Edge готов сразу, сертификаты lego выпускает в фоне:
       `ssh germany-02 sudo k3s kubectl -n hindsight logs deploy/hindsight-edge -c lego --tail=30`.
-7. **Переход со staging на боевые сертификаты.**
+6. **Переход со staging на боевые сертификаты.**
    1. Дождаться, когда `curl -skv https://hindsight.gistrec.cloud/health 2>&1 | grep issuer`
       покажет `(STAGING)` для обоих имён.
    2. Поставить `acme_staging: false` (PR).
    3. Снова запустить `deploy.sh`. Edge пересоздастся, lego выпустит боевые
       сертификаты в свой каталог на томе.
-8. **Мониторинг** включается в infra: пробы, prometheus-джоба `hindsight`,
+7. **Мониторинг** включается в infra: пробы, prometheus-джоба `hindsight`,
    `ops/netdata/health.d` этого репо на паренте.
 
 Проверка:

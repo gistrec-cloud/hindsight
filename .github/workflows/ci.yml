@@ -29,7 +29,7 @@ jobs:
           cm = next(d for d in docs if d and d["kind"] == "ConfigMap" and "lego.sh" in d.get("data", {}))
           open("out/lego.sh", "w").write(cm["data"]["lego.sh"])
           EOF
-          shellcheck deploy/deploy.sh out/host/hindsight-backup.sh
+          shellcheck deploy/deploy.sh deploy/init-1password.sh out/host/hindsight-backup.sh
           shellcheck --shell=sh out/lego.sh
 
       - name: Actionlint
