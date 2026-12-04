@@ -1,0 +1,38 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  render:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7.0.1
+
+      - name: Install render dependencies
+        run: python3 -m pip install --user jinja2 pyyaml
+
+      # Рендер с фиктивными секретами и адресами из RFC 5737: без op и ssh.
+      - name: Dry-run render and manifest checks
+        run: deploy/deploy.sh --dry-run --secrets-file deploy/fixtures/secrets.json --local deploy/fixtures/local.yaml
+
+      - name: Shellcheck
+        run: |
+          python3 - <<'EOF'
+          import yaml
+          docs = yaml.safe_load_all(open("out/manifests/hindsight.yaml"))
+          cm = next(d for d in docs if d and d["kind"] == "ConfigMap" and "lego.sh" in d.get("data", {}))
+          open("out/lego.sh", "w").write(cm["data"]["lego.sh"])
+          EOF
+          shellcheck deploy/deploy.sh deploy/init-1password.sh out/host/hindsight-backup.sh
+          shellcheck --shell=sh out/lego.sh
+
+      - name: Actionlint
+        run: |
+          bash <(curl -sSfL https://raw.githubusercontent.com/rhysd/actionlint/v1.7.12/scripts/download-actionlint.bash) 1.7.12
+          ./actionlint -color

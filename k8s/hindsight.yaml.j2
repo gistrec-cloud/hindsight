@@ -1,0 +1,349 @@
+# {{ generated_by }}
+# k3s auto-deploy (AddOn hindsight): Postgres, API, Control Plane, edge, сеть.
+# Секреты — в hindsight-secrets.yaml, неймспейс и классы — в hindsight-base.yaml.
+# Удаление объекта из этого файла удаляет его из кластера, удаление файла — нет.
+{% set labels = {'app.kubernetes.io/part-of': 'hindsight'} %}
+{% from 'macros.j2' import pod_hardening, container_hardening %}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: hindsight-postgres-init
+  namespace: {{ namespace }}
+data:
+  # Только при пустом каталоге данных (initdb). Роль приложения — владелец базы,
+  # но не superuser; расширения ставит суперпользователь, миграции их пропускают.
+  10-hindsight.sh: |
+    #!/bin/bash
+    set -euo pipefail
+    psql -v ON_ERROR_STOP=1 -v app_user="$HINDSIGHT_DB_USER" -v app_password="$HINDSIGHT_DB_PASSWORD" \
+      -v db="$POSTGRES_DB" --username "$POSTGRES_USER" --dbname "$POSTGRES_DB" <<'EOSQL'
+    CREATE ROLE :"app_user" LOGIN PASSWORD :'app_password';
+    ALTER DATABASE :"db" OWNER TO :"app_user";
+{% for ext in postgres_extensions %}
+    CREATE EXTENSION IF NOT EXISTS {{ ext }} SCHEMA public;
+{% endfor %}
+    EOSQL
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: hindsight-postgres
+  namespace: {{ namespace }}
+spec:
+  selector:
+    app.kubernetes.io/name: hindsight-postgres
+  ports:
+    - name: postgres
+      port: 5432
+      targetPort: postgres
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: hindsight-postgres
+  namespace: {{ namespace }}
+  labels: {{ labels | combine({'app.kubernetes.io/name': 'hindsight-postgres'}) | to_json }}
+spec:
+  serviceName: hindsight-postgres
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: hindsight-postgres
+  template:
+    metadata:
+      labels: {{ labels | combine({'app.kubernetes.io/name': 'hindsight-postgres'}) | to_json }}
+    spec:
+      {{ pod_hardening(999) }}
+      terminationGracePeriodSeconds: 60
+      containers:
+        - name: postgres
+          image: {{ postgres_image | to_json }}
+          args:
+            - postgres
+{% for key, value in postgres_settings.items() %}
+            - "-c"
+            - {{ (key ~ '=' ~ value) | to_json }}
+{% endfor %}
+          env:
+            - { name: POSTGRES_USER, value: postgres }
+            - { name: POSTGRES_DB, value: {{ postgres_db | to_json }} }
+            - { name: HINDSIGHT_DB_USER, value: {{ postgres_user | to_json }} }
+            # Подкаталог: в корень тома local-path initdb не пишет (там бывает lost+found).
+            - { name: PGDATA, value: /var/lib/postgresql/data/pgdata }
+            - { name: POSTGRES_INITDB_ARGS, value: "--data-checksums" }
+          envFrom:
+            - secretRef:
+                name: hindsight-postgres
+          ports:
+            - { name: postgres, containerPort: 5432 }
+          readinessProbe:
+            exec:
+              command: [pg_isready, -h, 127.0.0.1, -U, postgres, -d, {{ postgres_db | to_json }}]
+            periodSeconds: 10
+            timeoutSeconds: 5
+          livenessProbe:
+            exec:
+              command: [pg_isready, -h, 127.0.0.1, -U, postgres]
+            initialDelaySeconds: 30
+            periodSeconds: 20
+            timeoutSeconds: 5
+            failureThreshold: 6
+          resources: {{ postgres_resources | to_json }}
+          {{ container_hardening() }}
+          volumeMounts:
+            - { name: data, mountPath: /var/lib/postgresql/data }
+            - { name: init, mountPath: /docker-entrypoint-initdb.d, readOnly: true }
+            - { name: dshm, mountPath: /dev/shm }
+      volumes:
+        - name: init
+          configMap:
+            name: hindsight-postgres-init
+            defaultMode: 0555
+        # Параллельным воркерам PG мало штатных 64 МБ /dev/shm; считается в лимит памяти.
+        - name: dshm
+          emptyDir:
+            medium: Memory
+            sizeLimit: 128Mi
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        storageClassName: hindsight-local-retain
+        accessModes: [ReadWriteOnce]
+        resources:
+          requests:
+            storage: {{ postgres_storage }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: hindsight-api
+  namespace: {{ namespace }}
+spec:
+  selector:
+    app.kubernetes.io/name: hindsight-api
+  ports:
+    - name: http
+      port: 8888
+      targetPort: http
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: hindsight-api
+  namespace: {{ namespace }}
+  labels: {{ labels | combine({'app.kubernetes.io/name': 'hindsight-api'}) | to_json }}
+spec:
+  replicas: 1
+  # hostPort не даёт двум подам сосуществовать, а воркер должен быть один со
+  # стабильным WORKER_ID — старый под уходит раньше нового.
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: hindsight-api
+  template:
+    metadata:
+      labels: {{ labels | combine({'app.kubernetes.io/name': 'hindsight-api'}) | to_json }}
+      annotations:
+        hindsight.gistrec.cloud/checksum: {{ secret_checksums['hindsight-api'] | to_json }}
+    spec:
+      {{ pod_hardening(1000) }}
+      # Воркеру нужно до 60 с, чтобы вернуть взятые задачи (installation.md).
+      terminationGracePeriodSeconds: {{ api_termination_grace }}
+      containers:
+        - name: api
+          image: {{ api_image | to_json }}
+          command: [hindsight-api]
+          workingDir: /app/api
+          ports:
+            - name: http
+              containerPort: 8888
+              hostIP: {{ host_ip | to_json }}
+              hostPort: {{ api_host_port }}
+          envFrom:
+            - secretRef:
+                name: hindsight-api
+          env:
+{% for key, value in api_env.items() %}
+            - { name: {{ key }}, value: {{ value | string | to_json }} }
+{% endfor %}
+          # Первый старт гоняет все миграции — до 10 минут, прежде чем liveness вступит.
+          startupProbe:
+            httpGet: { path: /health/live, port: http }
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 120
+          livenessProbe:
+            httpGet: { path: /health/live, port: http }
+            periodSeconds: 15
+            timeoutSeconds: 5
+            failureThreshold: 4
+          readinessProbe:
+            httpGet: { path: /health/ready, port: http }
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 3
+          resources: {{ api_resources | to_json }}
+          {{ container_hardening() }}
+          volumeMounts:
+            - { name: tmp, mountPath: /tmp }
+      volumes:
+        - name: tmp
+          emptyDir:
+            sizeLimit: 512Mi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: hindsight-cp
+  namespace: {{ namespace }}
+  labels: {{ labels | combine({'app.kubernetes.io/name': 'hindsight-cp'}) | to_json }}
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: hindsight-cp
+  template:
+    metadata:
+      labels: {{ labels | combine({'app.kubernetes.io/name': 'hindsight-cp'}) | to_json }}
+      annotations:
+        hindsight.gistrec.cloud/checksum: {{ secret_checksums['hindsight-cp'] | to_json }}
+    spec:
+      # Образ по умолчанию работает от root; 1000 — пользователь node в нём же.
+      {{ pod_hardening(1000) }}
+      terminationGracePeriodSeconds: 30
+      containers:
+        - name: cp
+          image: {{ cp_image | to_json }}
+          # Без start-all.sh: он по умолчанию поднимает и API, которого в этом образе нет.
+          command: [node, server.js]
+          workingDir: /app/control-plane
+          ports:
+            - { name: http, containerPort: 9999 }
+          envFrom:
+            - secretRef:
+                name: hindsight-cp
+          env:
+            - { name: PORT, value: "9999" }
+            - { name: HOSTNAME, value: 0.0.0.0 }
+            - { name: NODE_ENV, value: production }
+            - { name: NEXT_TELEMETRY_DISABLED, value: "1" }
+            - { name: HINDSIGHT_CP_DATAPLANE_API_URL, value: "http://hindsight-api:8888" }
+          readinessProbe:
+            httpGet: { path: /api/health, port: http }
+            periodSeconds: 10
+            timeoutSeconds: 5
+          livenessProbe:
+            httpGet: { path: /api/health, port: http }
+            initialDelaySeconds: 20
+            periodSeconds: 20
+            timeoutSeconds: 5
+            failureThreshold: 4
+          resources: {{ cp_resources | to_json }}
+          {{ container_hardening() }}
+          volumeMounts:
+            - { name: next-cache, mountPath: /app/control-plane/.next/cache }
+            - { name: tmp, mountPath: /tmp }
+      volumes:
+        - name: next-cache
+          emptyDir:
+            sizeLimit: 256Mi
+        - name: tmp
+          emptyDir:
+            sizeLimit: 128Mi
+---
+# Входящие только перечисленные; исходящие не трогаем (LLM API, DNS).
+# kube-router пускает трафик с самого узла (kubelet-пробы) отдельным правилом.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: hindsight-postgres
+  namespace: {{ namespace }}
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: hindsight-postgres
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: hindsight-api
+      ports:
+        - { port: 5432, protocol: TCP }
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: hindsight-api
+  namespace: {{ namespace }}
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: hindsight-api
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: hindsight-cp
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: hindsight-edge
+{% for cidr in api_allow_from %}
+        - ipBlock: { cidr: {{ cidr | to_json }} }
+{% endfor %}
+      ports:
+        - { port: 8888, protocol: TCP }
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: hindsight-cp
+  namespace: {{ namespace }}
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: hindsight-cp
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: hindsight-edge
+      ports:
+        - { port: 9999, protocol: TCP }
+---
+# Edge принимает интернет: hostPort на публичном адресе, источник — клиент.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: hindsight-edge
+  namespace: {{ namespace }}
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: hindsight-edge
+  policyTypes: [Ingress]
+  ingress:
+    - ports:
+        - { port: 8080, protocol: TCP }
+        - { port: 8443, protocol: TCP }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: hindsight-cp
+  namespace: {{ namespace }}
+spec:
+  selector:
+    app.kubernetes.io/name: hindsight-cp
+  ports:
+    - name: http
+      port: 9999
+      targetPort: http
+{% include 'edge.yaml.j2' with context %}

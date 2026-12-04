@@ -1,0 +1,13 @@
+# {{ generated_by }}
+[Unit]
+Description=Hindsight (k3s Postgres) nightly backup
+Requires=k3s.service
+After=k3s.service
+
+[Service]
+Type=oneshot
+# Необязательный (ведущий -): файла нет, когда офсайт выключен.
+EnvironmentFile=-/etc/hindsight-backup.env
+ExecStart=/usr/local/bin/hindsight-backup.sh
+Nice=10
+IOSchedulingClass=idle

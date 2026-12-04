@@ -1,0 +1,12 @@
+# {{ generated_by }}
+[Unit]
+Description=Run the Hindsight backup nightly
+
+[Timer]
+# Вне окна ежедневной перезагрузки хоста (cron владельца, 04:15 + 1 мин).
+OnCalendar=*-*-* {{ '%02d' | format(backup_hour) }}:{{ '%02d' | format(backup_minute) }}:00
+# Догоняет пропущенный запуск, если хост в это время лежал.
+Persistent=true
+
+[Install]
+WantedBy=timers.target

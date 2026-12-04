@@ -1,0 +1,23 @@
+# Модели, которые запекаются в образ (fetch_models.py). Одна строка — один файл:
+#   <каталог в /models> <репозиторий HF> <ревизия (commit)> <путь в репозитории> <sha256>
+# Ревизия — коммит, а не ветка: пересборка того же Dockerfile даёт те же байты.
+# Пути в /models — те, что ждёт deploy/config.yaml (embeddings_onnx /
+# reranker_onnx). Сменить эмбеддинг после первой записи в банк =
+# `hindsight-admin reembed` — выбирать до деплоя. Выбор — по RU/EN-эвалу
+# (docs/models.md): лучший recall из кандидатов при той же ширине 384.
+#
+# Эмбеддинг: hindsight-ai/hs-embed-1 (MIT, 384 dim, mean pooling, без префиксов
+# query:/passage: — render.py выставляет их пустыми).
+embed hindsight-ai/hs-embed-1 241c31fa81801ed1fedc5370a008b89d8ccba025 onnx/model.onnx ad880bb19889113774d139ca02c20d4eeda936ebefb3e0d647492b20968ce432
+embed hindsight-ai/hs-embed-1 241c31fa81801ed1fedc5370a008b89d8ccba025 tokenizer.json f34b44a6dc8a0eef651bfa10e8325057530152606a69d9c3b6ae02efb1558f0a
+embed hindsight-ai/hs-embed-1 241c31fa81801ed1fedc5370a008b89d8ccba025 tokenizer_config.json 57fe0be2dd693c002ded76d476e3e4f280f8756f7a9c130bc9d7c6005044dda8
+embed hindsight-ai/hs-embed-1 241c31fa81801ed1fedc5370a008b89d8ccba025 config.json 2085fb758dee656c5081c0273b64b450c2b07c71178a5e9478eac322ce43b4c0
+# Реранкер: cross-encoder/mmarco-mMiniLMv2-L12-H384-v1 (Apache-2.0, многоязычный),
+# int8 под AVX2. Есть и onnx/model_qint8_avx512_vnni.onnx — только после замера
+# качества и латентности на germany-02.
+rerank cross-encoder/mmarco-mMiniLMv2-L12-H384-v1 1427fd652930e4ba29e8149678df786c240d8825 onnx/model_quint8_avx2.onnx 6c2513767fb63d008a4377bef7a7a3555433d9436342bb53e35a3a72ffc52d4b
+rerank cross-encoder/mmarco-mMiniLMv2-L12-H384-v1 1427fd652930e4ba29e8149678df786c240d8825 tokenizer.json 62c24cdc13d4c9952d63718d6c9fa4c287974249e16b7ade6d5a85e7bbb75626
+rerank cross-encoder/mmarco-mMiniLMv2-L12-H384-v1 1427fd652930e4ba29e8149678df786c240d8825 tokenizer_config.json e7fbfbfa6347b4e414c1cee50d142e2c2f9a895dad68b068ae83a8b564c3837e
+rerank cross-encoder/mmarco-mMiniLMv2-L12-H384-v1 1427fd652930e4ba29e8149678df786c240d8825 special_tokens_map.json 378eb3bf733eb16e65792d7e3fda5b8a4631387ca04d2015199c4d4f22ae554d
+rerank cross-encoder/mmarco-mMiniLMv2-L12-H384-v1 1427fd652930e4ba29e8149678df786c240d8825 sentencepiece.bpe.model cfc8146abe2a0488e9e2a0c56de7952f7c11ab059eca145a0a727afce0db2865
+rerank cross-encoder/mmarco-mMiniLMv2-L12-H384-v1 1427fd652930e4ba29e8149678df786c240d8825 config.json cc2cfe51aa3fd759d21d21acf5dfd6994aa67a3c9210636d22e143699d336c77

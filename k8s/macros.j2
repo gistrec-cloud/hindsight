@@ -1,0 +1,21 @@
+{# Общие куски манифестов: импортируются из hindsight.yaml.j2 и hindsight-edge.yaml.j2. #}
+{% macro pod_hardening(uid) -%}
+      priorityClassName: hindsight
+      # Иначе Service hindsight-api дал бы подам HINDSIGHT_API_PORT=tcp://…,
+      # и API прочитал бы его как свой порт.
+      enableServiceLinks: false
+      automountServiceAccountToken: false
+      securityContext:
+        runAsUser: {{ uid }}
+        runAsGroup: {{ uid }}
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+{%- endmacro %}
+{# `-%}` срезает отступ первой строки тела, его даёт место вызова; у остальных строк он свой. #}
+{% macro container_hardening() -%}
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: [ALL]
+{%- endmacro %}
