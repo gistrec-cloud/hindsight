@@ -1,0 +1,245 @@
+# Клиенты: omp, Claude Code, curl
+
+Как устроен доступ:
+
+- API и MCP доступны по `https://hindsight.gistrec.cloud`. Авторизация на
+  edge: строго `Authorization: Bearer <токен>`, с заглавной `B` и одним
+  пробелом.
+- У каждого клиента свой токен (запись `hindsight-clients` в 1Password,
+  [operations.md](operations.md#секреты-1password)). Edge узнаёт клиента по
+  токену и передаёт в API общий ключ.
+- Неизвестный токен получает 401 без похода в API.
+- Права у всех клиентов одинаковые: полный доступ ко всем банкам. Так устроен
+  `ApiKeyTenantExtension`. Токен разделяет клиентов для отзыва и аудита, но не
+  по правам.
+- Без токена закрыто всё, включая `/health` и `/v1/version` (401).
+  `/metrics`, `/docs`, `/redoc` и `/openapi.json` снаружи отдают 404.
+- UI (`https://hindsight-ui.gistrec.cloud`) защищён basic-auth и ключом CP,
+  клиентские токены к нему не относятся.
+- Модель данных:
+  - один банк на продукт;
+  - проект внутри банка помечается тегом `project:<repo>`;
+  - разные продукты держат в разных банках.
+
+## Токены
+
+Токен нельзя передавать в аргументах команд: он виден в `ps`, в истории шелла
+и в `claude mcp list`. Его нельзя класть в репозиторий и в общее окружение
+шелла. omp читает `HINDSIGHT_API_TOKEN` из окружения, и токен другого клиента
+под этим именем подменил бы токен omp.
+
+| Клиент | Keychain service | Как клиент получает токен |
+|---|---|---|
+| `omp-mac` | `hindsight-omp-mac` | `HINDSIGHT_API_TOKEN` в `~/.omp/agent/.env` (chmod 600) |
+| `claude-code` | `hindsight-claude-code` | MCP: `headersHelper`; плагин: `apiToken` в `~/.hindsight/coding-agent.json` (chmod 600) |
+| `curl` | `hindsight-curl` | `HS_TOKEN` только в текущем шелле, функция `hs` ниже |
+
+```bash
+# -w последним без значения: значение вводится интерактивно
+security add-generic-password -a "$USER" -s hindsight-omp-mac -w
+```
+
+## omp
+
+Что omp делает с сервером:
+
+- На старте сессии (`memory.backend: hindsight`) отправляет
+  `PUT /v1/default/banks/<bank>` с миссиями из настроек. Это create-or-update,
+  то есть банк создаётся, если его нет.
+  - Если задать `hindsight.retainMission`, omp будет перезаписывать
+    `retain_mission` банка при каждом запуске. Миссию лучше задать на сервере
+    один раз, а в omp не задавать.
+- При `mentalModelAutoSeed` (по умолчанию включён) создаёт недостающие
+  встроенные ментальные модели. В режиме `per-project-tagged` это
+  `user-preferences` и по паре `project-conventions-<repo>` /
+  `project-decisions-<repo>` на репозиторий. У них trigger
+  `refresh_after_consolidation: true`, и это главный неочевидный источник
+  расходов LLM.
+- На первом ходе делает recall, каждые `retainEveryNTurns` ходов — retain с
+  `async: true`. Если сервер недоступен, записи ложатся в outbox
+  `~/.omp/agent/hindsight-outbox/`, а `/memory enqueue` досылает их.
+
+`~/.omp/agent/.env` (chmod 600):
+
+```dotenv
+HINDSIGHT_API_TOKEN=<токен клиента omp-mac>
+```
+
+Здесь не должно быть `HINDSIGHT_API_URL`, `HINDSIGHT_BANK_ID` и
+`HINDSIGHT_SCOPING`. Переменная окружения перекрывает `config.yml`, и все
+репозитории разом уехали бы на один URL и банк.
+
+`~/.omp/agent/config.yml` (общие настройки; бэкенд памяти глобально не
+включаем):
+
+```yaml
+hindsight:
+  retainMode: full-session
+  retainEveryNTurns: 3
+  recallBudget: mid
+  recallMaxTokens: 1024
+  recallTimeoutMs: 30000     # реранкер на CPU
+  reflectTimeoutMs: 120000
+  mentalModelsEnabled: true
+  mentalModelAutoSeed: false # модели создаются вручную, с cron-триггером (ниже)
+```
+
+`<repo>/.omp/config.yml`:
+
+```yaml
+memory:
+  backend: hindsight
+hindsight:
+  apiUrl: https://hindsight.gistrec.cloud
+  bankId: <bank>
+  scoping: per-project-tagged   # retain с тегом project:<repo>; recall: свой проект + нетегированное
+  globalScope: true             # агент может сохранить факт для всего продукта
+```
+
+Как работает `per-project-tagged`:
+
+- Тег: `project:` плюс имя каталога основного checkout в нижнем регистре.
+- Recall идёт с `tags_match: any`: видны факты своего репо и все нетегированные
+  факты банка.
+- `scoping: global` с отдельным `bankId` даёт изолированный банк на один
+  проект.
+
+### Стоимость: retainMode и ментальные модели
+
+- **`full-session`** (по умолчанию):
+  - один документ на сессию, `update_mode: replace`;
+  - Hindsight извлекает факты только из новых и изменившихся чанков;
+  - объём LLM-извлечения ≈ 1× от расшифровки.
+- **`last-turn`** берёт окно в 5 ходов с перекрытием 2. Получается ≈ 1.7× от
+  расшифровки плюс дубли, которые потом схлопывает консолидация.
+- В транскрипт попадает только текст user и assistant, без вызовов
+  инструментов и thinking. Главный рычаг экономии не режим, а `autoRetain`.
+- **Ментальные модели.** Каждый refresh — это вызов уровня reflect. Сервер
+  ограничивает refresh одним разом в 6 часов на модель
+  (`HINDSIGHT_API_MENTAL_MODEL_MIN_REFRESH_INTERVAL_SECONDS=21600` в
+  `deploy/config.yaml`). Ещё дешевле создать модели самим с cron-триггером:
+  omp увидит их по `id` и не станет пересоздавать.
+
+```bash
+for kind in conventions decisions; do
+  hs POST /v1/default/banks/<bank>/mental-models --json "$(jq -n --arg k "$kind" --arg r <repo> '{
+    id: ("project-" + $k + "-" + $r),
+    name: (if $k == "conventions" then "Project conventions" else "Project decisions" end),
+    source_query: (if $k == "conventions" then "What coding conventions, tooling and workflow rules does this project follow?" else "What significant technical decisions were made in this project and why?" end),
+    tags: ["project:" + $r],
+    max_tokens: 4096,
+    trigger: {mode: "delta", refresh_after_consolidation: false, refresh_cron: "0 4 * * *"}
+  }')"
+done
+```
+
+Существующую модель переводят на расписание через
+`PATCH /v1/default/banks/<bank>/mental-models/<id>` с тем же `trigger`. Тик cron
+без новых фактов сервер пропускает. Самый дешёвый вариант —
+`mentalModelsEnabled: false`: recall при этом продолжает работать.
+
+## Claude Code
+
+### MCP напрямую (без хуков и авто-retain)
+
+Hindsight отдаёт MCP по Streamable HTTP на `/mcp/<bank>/`, по одному банку на
+подключение. Токен лучше отдавать через `headersHelper`: тогда он не лежит ни в
+одном файле.
+
+Скрипт хранится вне репозиториев, chmod 700:
+
+```sh
+#!/bin/sh
+# headersHelper для MCP Hindsight: JSON с заголовками в stdout
+set -eu
+token=$(security find-generic-password -a "$USER" -s hindsight-claude-code -w)
+printf '{"Authorization":"Bearer %s"}\n' "$token"
+```
+
+```bash
+claude mcp add-json --scope user hindsight-<bank> \
+  '{"type":"http","url":"https://hindsight.gistrec.cloud/mcp/<bank>/","headersHelper":"/абсолютный/путь/hindsight-mcp-headers"}'
+```
+
+Нельзя писать `--header "Authorization: Bearer $TOKEN"`: токен окажется в `ps`,
+в истории и открытым текстом в `~/.claude.json`.
+
+MCP-инструменты принимают `tags` и `tags_match`, но сами их не ставят. Чтобы
+записи совпадали с omp, в `CLAUDE.md` репозитория нужно правило:
+
+```markdown
+## Память (Hindsight, MCP hindsight-<bank>)
+- retain: всегда передавай tags: ["project:<repo>"]; без тега только факты, общие для продукта.
+- recall/reflect: tags: ["project:<repo>"], tags_match: "any".
+```
+
+### Плагин `@vectorize-io/hindsight-coding-agents` (хуки и авто-retain)
+
+```bash
+npx @vectorize-io/hindsight-coding-agents install claude-code \
+  --server self-hosted --api-url https://hindsight.gistrec.cloud
+```
+
+`~/.hindsight/coding-agent.json` (chmod 600), согласованный с omp:
+
+```jsonc
+{
+  "serverMode": "self-hosted",
+  "apiUrl": "https://hindsight.gistrec.cloud",
+  "apiToken": "<токен claude-code>",   // не через HINDSIGHT_API_TOKEN: это имя читает omp
+  "optInOnly": true,
+  "optInPaths": ["~/Projects/<product>"],
+  "mapPathToBank": { "/Users/<user>/Projects/<product>": "<bank>" },
+  "retainTags": ["project:{gitProject}"],
+  "recallTags": ["project:{gitProject}"],
+  "recallTagsMatch": "any",
+  "autoInject": "recall",               // без LLM на первом промпте
+  "autoSeed": false,
+  "gitIngest": "none",
+  "codebaseSurvey": false,
+  "pages": {
+    "Component map": false,
+    "Core concepts": false,
+    "Conventions and patterns": false,
+    "Key decisions and rationale": false,
+    "Initiatives and enhancements": false
+  },
+  "manageBankConfig": false             // hindsightai/hindsight#7020: меняет извлечение для всех клиентов банка
+}
+```
+
+Особенности:
+
+- `{gitProject}` не приводится к нижнему регистру, а omp приводит. Имена
+  репозиториев лучше держать в нижнем регистре.
+- Каждый Stop хука пишет сессию обратно. Это тот же класс расходов, что
+  `autoRetain` у omp.
+
+## curl
+
+Токен передаётся через `--config` из stdin, поэтому не виден в `ps` и не
+попадает в историю:
+
+```bash
+export HS=https://hindsight.gistrec.cloud
+HS_TOKEN="$(security find-generic-password -a "$USER" -s hindsight-curl -w)"
+hs() {
+  local m=$1 p=$2; shift 2
+  printf 'header = "Authorization: Bearer %s"\n' "$HS_TOKEN" |
+    curl -sS --fail-with-body -X "$m" --config - "$HS$p" "$@"
+}
+```
+
+```bash
+hs GET /health; hs GET /v1/version
+hs PUT /v1/default/banks/<bank> --json '{"retain_mission": "Факты о продукте: архитектура, решения, договорённости."}'
+hs POST /v1/default/banks/<bank>/memories --json '{"items": [{"content": "...", "tags": ["project:<repo>"]}]}'
+hs POST /v1/default/banks/<bank>/memories/recall --json '{"query": "...", "budget": "mid", "max_tokens": 1024, "tags": ["project:<repo>"], "tags_match": "any"}'
+hs POST /v1/default/banks/<bank>/reflect --json '{"query": "...", "budget": "low", "tags": ["project:<repo>"], "tags_match": "any"}'
+hs GET '/v1/default/banks/<bank>/operations?limit=20'
+hs GET '/v1/default/banks/<bank>/llm-requests/stats?period=30d&split_by=operation'
+hs GET /v1/default/banks/<bank>/stats
+```
+
+`tags_match: "any_strict"` даёт строгую изоляцию внутри банка: нетегированные
+факты отбрасываются.
