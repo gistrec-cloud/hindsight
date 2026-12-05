@@ -122,13 +122,16 @@ k() { remote "sudo -n /usr/local/bin/k3s kubectl $(printf '%q ' "$@")"; }
 
 # put SRC DEST MODE: 0 — файл обновлён, 1 — уже совпадал. Пишется во временный
 # DEST.tmp и переименовывается: k3s подхватывает только *.yaml, частичный файл
-# он не увидит.
+# он не увидит. Зовётся из `if`, где set -e не действует: каждый сбой — явный die,
+# иначе упавшая запись выглядела бы как «обновлён».
 put() {
   local src="$1" dest="$2" mode="$3" want have
-  want="$(shasum -a 256 "$src" | cut -d' ' -f1)"
+  want="$(shasum -a 256 "$src" | cut -d' ' -f1)" && [[ -n "$want" ]] || die "не посчитать sha256 $src"
+  # Пусто, если файла на хосте ещё нет: тогда пишем.
   have="$(remote "sudo -n sha256sum -- '$dest' 2>/dev/null | cut -d' ' -f1" || true)"
   [[ "$want" == "$have" ]] && return 1
-  ssh -o BatchMode=yes "$host" "sudo -n sh -c 'umask 077; cat >\"\$1.tmp\" && chown root:root \"\$1.tmp\" && chmod $mode \"\$1.tmp\" && mv \"\$1.tmp\" \"\$1\"' sh '$dest'" <"$src"
+  ssh -o BatchMode=yes "$host" "sudo -n sh -c 'umask 077; cat >\"\$1.tmp\" && chown root:root \"\$1.tmp\" && chmod $mode \"\$1.tmp\" && mv \"\$1.tmp\" \"\$1\"' sh '$dest'" <"$src" ||
+    die "не записать $host:$dest"
   log "обновлён $host:$dest"
 }
 
