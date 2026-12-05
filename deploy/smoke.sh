@@ -243,7 +243,7 @@ probe_out="$(printf '%s\n' "$probe_script" |
   ssh -o BatchMode=yes -o ConnectTimeout=15 "$probe" bash -s -- "'$ports'" $addrs)" || probe_rc=$?
 why=()
 ((probe_rc == 0)) || why+=("ssh $probe: код $probe_rc")
-[[ -n "$edge_ip" && $'\n'"$addrs"$'\n' == *$'\n'"$edge_ip"$'\n'* ]] || why+=("адрес edge «$edge_ip» не среди адресов хоста")
+[[ -n "$edge_ip" && $'\n'"$addrs"$'\n' == *$'\n'"$edge_ip"$'\n'* ]] || why+=("адрес edge «${edge_ip}» не среди адресов хоста")
 for ip in $addrs; do
   for p in $ports; do
     n="$(awk -v i="$ip" -v p="$p" '$1 == i && $2 == p && ($3 == "open" || $3 == "closed")' <<<"$probe_out" | wc -l | tr -d ' ')"
