@@ -121,16 +121,17 @@ lego проверяет HTTP-01 по публичному имени. Без з�
       digest из итога прогона и вписать в `api_image` отдельным PR.
 4. **Диск.** Свободного места на хосте должно быть заведомо больше 15% (порог
    выселения образов kubelet) плюс ~5 ГБ.
-5. **Деплой.** `acme_staging: true` (стоит в `config.yaml`).
+5. **Деплой.** На новом хосте сначала `acme_staging: true` (в `config.yaml`
+   или `deploy/local.yaml`): неудачные проверки HTTP-01 не тратят лимиты LE.
    1. Запустить `deploy/deploy.sh`.
-   2. Скрипт ждёт rollout. Первый старт с пуллом образов и всеми миграциями
-      занимает до 15 минут.
+   2. Скрипт ждёт применения манифестов и rollout. Первый старт с пуллом
+      образов и всеми миграциями занимает до 15 минут.
    3. Edge готов сразу, сертификаты lego выпускает в фоне:
       `ssh germany-02 sudo k3s kubectl -n hindsight logs deploy/hindsight-edge -c lego --tail=30`.
 6. **Переход со staging на боевые сертификаты.**
-   1. Дождаться, когда `curl -skv https://hindsight.gistrec.cloud/health 2>&1 | grep issuer`
-      покажет `(STAGING)` для обоих имён.
-   2. Поставить `acme_staging: false` (PR).
+   1. Дождаться, когда `echo | openssl s_client -connect hindsight.gistrec.cloud:443 -servername hindsight.gistrec.cloud 2>/dev/null | openssl x509 -noout -issuer`
+      покажет `(STAGING)`; то же для имени UI.
+   2. Вернуть `acme_staging: false`.
    3. Снова запустить `deploy.sh`. Edge пересоздастся, lego выпустит боевые
       сертификаты в свой каталог на томе.
 7. **Мониторинг** включается в infra: пробы, prometheus-джоба `hindsight`,

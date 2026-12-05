@@ -46,11 +46,11 @@ api_allow_from: [10.10.0.0/24]
 # из трёх (на двух других соседский xray и nginx), DNAT их не касается.
 api_hostname: hindsight.gistrec.cloud
 ui_hostname: hindsight-ui.gistrec.cloud
-# Let's Encrypt HTTP-01 через webroot edge. Staging — для первого прогона:
-# сертификат недоверенный, зато лимиты LE не тратятся. Смена staging ↔ боевой
-# сама выпускает новый сертификат (у каждого свой каталог на томе). Email
-# аккаунта LE — поле acme_email в 1Password.
-acme_staging: true
+# Let's Encrypt HTTP-01 через webroot edge. true — сервер LE staging
+# (недоверенный сертификат, лимиты LE не тратятся): для первого прогона на новом
+# хосте. Смена staging ↔ боевой сама выпускает новый сертификат (у каждого свой
+# каталог на томе). Email аккаунта LE — поле acme_email в 1Password.
+acme_staging: false
 edge_cert_storage: 64Mi
 # Лимиты на клиентский IP. Burst большой: retain с хуков приходит пачками.
 edge_rate: 20r/s
