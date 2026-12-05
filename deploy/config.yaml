@@ -59,6 +59,20 @@ edge_conn_limit: 32
 # retain с полным транскриптом сессии; загрузка файлов в Hindsight выключена.
 edge_max_body: 32m
 
+# Права клиентских токенов (имена — поля client_tokens в secrets.tpl.json).
+# Клиент без admin ходит только в свои банки: API /v1/default/banks/<банк>/… и
+# MCP /mcp/<банк>/…, плюс /health и /version. Список банков, /v1/default/chunks,
+# knowledge-banks, MCP без банка и пути с %-кодами, .., // — 403. Сам банк
+# (запрос без подпути) — только GET, PUT и PATCH; удалить целиком можно лишь
+# банки с префиксом из temp_prefixes. admin: true — все пути. Это граница между
+# клиентами, пока у клиента нет чужого токена: токены одного хранилища 1Password
+# видны всем, кто его читает, поэтому admin лежит в «Gistrec Cloud».
+client_acl:
+  curl: { admin: true }
+  omp-mac: { banks: [gistrec] }
+  claude-code: { banks: [gistrec] }
+  agent: { banks: [gistrec], temp_prefixes: [smoke-, bench-] }
+
 # ── Ресурсы: Burstable (requests < limits), чтобы при нехватке памяти на хосте
 # OOM-killer выбирал наши поды раньше соседских процессов. ──
 priority_value: 1000

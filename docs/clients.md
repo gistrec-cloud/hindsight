@@ -5,22 +5,34 @@
 - API и MCP доступны по `https://hindsight.gistrec.cloud`. Авторизация на
   edge: строго `Authorization: Bearer <токен>`, с заглавной `B` и одним
   пробелом.
-- У каждого клиента свой токен: запись `hindsight-clients` в хранилище 1Password
-  «Agent Access», поле = имя клиента
+- У каждого клиента свой токен. Токены агентов лежат в записи `hindsight-clients`
+  хранилища 1Password «Agent Access», админский `curl` — в `hindsight-admin`
+  хранилища «Gistrec Cloud», поле = имя клиента
   ([operations.md](operations.md#секреты-1password)). Edge узнаёт клиента по
   токену и передаёт в API общий ключ.
 - Неизвестный токен получает 401 без похода в API.
-- Права у всех клиентов одинаковые: полный доступ ко всем банкам. Так устроен
-  `ApiKeyTenantExtension`. Токен разделяет клиентов для отзыва и аудита, но не
-  по правам.
+- Права задаёт `client_acl` в `deploy/config.yaml`, проверяет их edge: у
+  API своих прав нет (`ApiKeyTenantExtension` даёт общему ключу всё).
+  - Клиент без `admin` ходит только в свои банки: `/v1/default/banks/<банк>/…`
+    и MCP `/mcp/<банк>/…`, плюс `/health` и `/version`. Сам банк (путь без
+    подпути) — только GET, PUT и PATCH; удалить целиком можно лишь банки с
+    префиксом из `temp_prefixes` (у `agent` это `smoke-` и `bench-`).
+  - Остальное — 403: список банков, `/v1/default/chunks`, knowledge-banks, MCP
+    без банка, пути с %-кодами, `..`, `//` и `\`.
+  - `admin` (`curl`) ходит везде. Поэтому его токен в «Gistrec Cloud» с Touch
+    ID: токены одного хранилища видны всем, кто его читает, и токен админа в
+    «Agent Access» обошёл бы права агентов.
+  - Граница держится, пока у агента нет чужого токена. Агенты на одном
+    пользователе macOS читают всё «Agent Access» (`agent-secret` принимает любую
+    ссылку этого хранилища), поэтому разные зоны доверия разводятся по разным
+    хранилищам и пользователям, а не только по токенам.
 - Без токена закрыто всё, включая `/health` и `/v1/version` (401).
   `/metrics`, `/docs`, `/redoc` и `/openapi.json` снаружи отдают 404.
 - UI (`https://hindsight-ui.gistrec.cloud`) защищён basic-auth и ключом CP,
   клиентские токены к нему не относятся.
-- Модель данных:
-  - один банк на продукт;
-  - проект внутри банка помечается тегом `project:<repo>`;
-  - разные продукты держат в разных банках.
+- Модель данных: один банк на зону доверия (`gistrec` — все доверенные проекты),
+  тема проекта — дело recall, а не тегов каталога: инфру правят из разных
+  репозиториев.
 
 ## Токены
 
@@ -43,7 +55,7 @@ account'ом без Touch ID. Это делают два скрипта поль
 |---|---|---|
 | `omp-mac` | `op://Agent Access/hindsight-clients/omp-mac` | `HINDSIGHT_API_TOKEN` в `~/.omp/agent/.env` (chmod 600); в MCP-конфиге omp — значение `!<…>/agent-secret '<ссылка>'` |
 | `claude-code` | `op://Agent Access/hindsight-clients/claude-code` | MCP: `headersHelper` через `agent-secret`; плагин: `apiToken` в `~/.hindsight/coding-agent.json` (chmod 600) |
-| `curl` | `op://Agent Access/hindsight-clients/curl` | `HS_TOKEN` только в текущем шелле, функция `hs` ниже |
+| `curl` | `op://Gistrec Cloud/hindsight-admin/curl` | админ, все банки: `op read` с Touch ID в текущий шелл, функция `hs` ниже |
 | `agent` | `op://Agent Access/hindsight-clients/agent` | smoke-тесты и бенчмарки агентов: `agent-secret` или `agent-op-run` в момент запуска |
 
 ## omp
@@ -81,11 +93,15 @@ HINDSIGHT_API_TOKEN=<токен клиента omp-mac: agent-secret 'op://Agent
 `HINDSIGHT_SCOPING`. Переменная окружения перекрывает `config.yml`, и все
 репозитории разом уехали бы на один URL и банк.
 
-`~/.omp/agent/config.yml` (общие настройки; бэкенд памяти глобально не
-включаем):
+`~/.omp/agent/config.yml` — общие настройки всех репозиториев доверенной зоны:
 
 ```yaml
+memory:
+  backend: hindsight
 hindsight:
+  apiUrl: https://hindsight.gistrec.cloud
+  bankId: gistrec
+  scoping: global            # без тегов каталога, см. ниже
   retainMode: full-session
   retainEveryNTurns: 3
   recallBudget: mid
@@ -96,25 +112,25 @@ hindsight:
   mentalModelAutoSeed: false # модели создаются вручную, с cron-триггером (ниже)
 ```
 
-`<repo>/.omp/config.yml`:
+Репозиторий другой зоны доверия (bug-hunt: агенты читают чужой код) переключает
+бэкенд обратно в своём `<repo>/.omp/config.yml`. Токена доверенного банка у
+такой зоны быть не должно (см. права в начале):
 
 ```yaml
 memory:
-  backend: hindsight
-hindsight:
-  apiUrl: https://hindsight.gistrec.cloud
-  bankId: <bank>
-  scoping: per-project-tagged   # retain с тегом project:<repo>; recall: свой проект + нетегированное
-  globalScope: true             # агент может сохранить факт для всего продукта
+  backend: mnemopi
 ```
 
-Как работает `per-project-tagged`:
+Почему `global`, а не `per-project-tagged`:
 
-- Тег: `project:` плюс имя каталога основного checkout в нижнем регистре.
-- Recall идёт с `tags_match: any`: видны факты своего репо и все нетегированные
-  факты банка.
-- `scoping: global` с отдельным `bankId` даёт изолированный банк на один
-  проект.
+- `per-project-tagged` ставит тег `project:` плюс имя каталога основного
+  checkout, то есть по месту запуска сессии, а не по теме. Recall идёт с
+  `tags_match: any`: свой репозиторий и нетегированное.
+- Инфраструктуру правят из любых репозиториев. Факты такой сессии в
+  `edalle-foodops` получили бы тег `project:edalle-foodops`, и из `infra` их не
+  было бы видно.
+- `global` пишет без тегов, recall ищет по всему банку, нужное отбирают
+  эмбеддинги и реранкер по смыслу запроса.
 
 ### Стоимость: retainMode и ментальные модели
 
@@ -235,7 +251,7 @@ npx @vectorize-io/hindsight-coding-agents install claude-code \
 
 ```bash
 export HS=https://hindsight.gistrec.cloud
-HS_TOKEN="$(~/Projects/agent-guard/agent-access/agent-secret 'op://Agent Access/hindsight-clients/curl')"
+HS_TOKEN="$(op read 'op://Gistrec Cloud/hindsight-admin/curl')"   # Touch ID
 hs() {
   local m=$1 p=$2; shift 2
   printf 'header = "Authorization: Bearer %s"\n' "$HS_TOKEN" |

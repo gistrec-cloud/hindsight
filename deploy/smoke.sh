@@ -193,7 +193,11 @@ code_of() { curl -s -o /dev/null -w '%{http_code}' --max-time 20 ${tls[@]+"${tls
 c="$(code_of "$API/health")"; check 2.1 "без токена → 401" "$c" "$([[ $c == 401 ]] && echo 0 || echo 1)"
 c="$(code_of --config "$work/badauth" "$API/health")"; check 2.2 "неверный токен → 401" "$c" "$([[ $c == 401 ]] && echo 0 || echo 1)"
 c="$(code_of -X POST "$API/mcp/smoke/")"; check 2.3 "/mcp/ без токена → 401" "$c" "$([[ $c == 401 ]] && echo 0 || echo 1)"
-call GET /v1/default/banks; check 2.4 "с токеном GET /v1/default/banks → 200" "$code" "$([[ $code == 200 ]] && echo 0 || echo 1)"
+# Токен agent ограничен своими банками (client_acl): список банков и чужой банк — 403.
+call GET /version; check 2.4 "с токеном GET /version → 200" "$code" "$([[ $code == 200 ]] && echo 0 || echo 1)"
+call GET /v1/default/banks; check 2.6 "ACL: список банков → 403" "$code" "$([[ $code == 403 ]] && echo 0 || echo 1)"
+call GET "/v1/default/banks/acl-probe-$$/memories/list"
+check 2.7 "ACL: чужой банк → 403" "$code" "$([[ $code == 403 ]] && echo 0 || echo 1)"
 c="$(code_of "https://$ui_host/")"; check 2.5 "UI без basic-auth → 401" "$c" "$([[ $c == 401 ]] && echo 0 || echo 1)"
 
 # ── 3. закрытые пути ──

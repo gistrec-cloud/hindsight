@@ -84,6 +84,11 @@ NetworkPolicy (встроенный в k3s kube-router):
   - Клиентский `Authorization: Bearer <токен>` превращается через `map` в имя
     клиента. Пустое имя получает 401, запрос до API не доходит.
   - В API уходит общий tenant-ключ (`upstream-auth.conf` из Secret).
+  - Права клиента — второй `map` по строке «клиент метод `$request_uri`»
+    (`client_acl` в `deploy/config.yaml`, строки генерирует `render.py`): чужой
+    банк, список банков и неоднозначные пути получают 403 до API. Проверяется
+    исходный `$request_uri`, потому что именно его получает API
+    ([clients.md](clients.md)).
   - В лог пишется имя клиента, а не токен.
   - `/metrics`, `/docs`, `/redoc` и `/openapi.json` отдают 404.
   - Лимиты на IP: `limit_req` (`edge_rate`, `edge_burst`), `limit_conn`, тело

@@ -87,9 +87,13 @@ https() { # имя путь [curl-флаги...]
   shift 2
   code --resolve "$h:$p443:127.0.0.1" --cacert "$certs/$h.crt" "$@" "https://$h:$p443$p"
 }
-token="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["client_tokens"]["agent"])' "$fixtures/secrets.json")"
-good=(-H "Authorization: Bearer $token")
+# Токены фикстур (не секрет) по имени клиента; права — client_acl из config.yaml.
+tok() { python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["client_tokens"][sys.argv[2]])' "$fixtures/secrets.json" "$1"; }
+good=(-H "Authorization: Bearer $(tok agent)")
+omp=(-H "Authorization: Bearer $(tok omp-mac)")
+admin=(-H "Authorization: Bearer $(tok curl)")
 bad=(-H "Authorization: Bearer $(printf '0%.0s' $(seq 64))")
+bank="$(python3 "$here/render.py" --local "$fixtures/local.yaml" get client_acl | python3 -c 'import json,sys; print(json.load(sys.stdin)["agent"]["banks"][0])')"
 
 check "/healthz" 200 "$(code "http://127.0.0.1:$p80/healthz")"
 check "ACME webroot на :80" challenge-ok \
@@ -100,11 +104,30 @@ check "API без токена" 401 "$(https "$api" /health)"
 check "API с чужим токеном" 401 "$(https "$api" /health "${bad[@]}")"
 check "MCP без токена" 401 "$(https "$api" /mcp/x/ -X POST)"
 check "API с токеном → апстрим" 502 "$(https "$api" /health "${good[@]}")"
-check "MCP с токеном → апстрим" 502 "$(https "$api" /mcp/x/ -X POST "${good[@]}")"
+check "MCP своего банка → апстрим" 502 "$(https "$api" "/mcp/$bank/" -X POST "${good[@]}")"
 for p in /metrics /docs /redoc /openapi.json; do
   check "$p закрыт" 404 "$(https "$api" "$p" "${good[@]}")"
 done
-check "тело 40 MB" 413 "$(head -c 41943040 /dev/zero | https "$api" /v1/x -X POST --data-binary @- "${good[@]}")"
+check "тело 40 MB" 413 "$(head -c 41943040 /dev/zero | https "$api" "/v1/default/banks/$bank/memories" -X POST --data-binary @- "${good[@]}")"
+
+# ── права клиентов: свой банк → апстрим (502), чужое → 403 ──
+check "ACL: свой банк" 502 "$(https "$api" "/v1/default/banks/$bank/memories/list" "${good[@]}")"
+check "ACL: свой банк PUT" 502 "$(https "$api" "/v1/default/banks/$bank" -X PUT "${good[@]}")"
+check "ACL: удалить свой банк" 403 "$(https "$api" "/v1/default/banks/$bank" -X DELETE "${good[@]}")"
+check "ACL: чужой банк" 403 "$(https "$api" /v1/default/banks/other/memories/list "${good[@]}")"
+check "ACL: имя банка с префиксом своего" 403 "$(https "$api" "/v1/default/banks/${bank}x/memories/list" "${good[@]}")"
+check "ACL: список банков" 403 "$(https "$api" /v1/default/banks "${good[@]}")"
+check "ACL: chunks вне банка" 403 "$(https "$api" /v1/default/chunks/x "${good[@]}")"
+check "ACL: MCP чужого банка" 403 "$(https "$api" /mcp/other/ -X POST "${good[@]}")"
+check "ACL: MCP без банка" 403 "$(https "$api" /mcp/ -X POST "${good[@]}")"
+check "ACL: .. в пути" 403 "$(https "$api" "/v1/default/banks/$bank/../other/memories" --path-as-is "${good[@]}")"
+check "ACL: %2F в пути" 403 "$(https "$api" "/v1/default/banks/$bank%2F..%2Fother/memories" "${good[@]}")"
+check "ACL: // в пути" 403 "$(https "$api" "//v1/default/banks/$bank/memories" --path-as-is "${good[@]}")"
+check "ACL: /version" 502 "$(https "$api" /v1/version "${good[@]}")"
+check "ACL: временный банк agent" 502 "$(https "$api" /v1/default/banks/bench-20261205-1 -X DELETE "${good[@]}")"
+check "ACL: временный банк не для omp-mac" 403 "$(https "$api" /v1/default/banks/bench-20261205-1 -X DELETE "${omp[@]}")"
+check "ACL: omp-mac в своём банке" 502 "$(https "$api" "/v1/default/banks/$bank/memories/recall" -X POST "${omp[@]}")"
+check "ACL: admin, список банков" 502 "$(https "$api" /v1/default/banks "${admin[@]}")"
 check "UI без basic-auth" 401 "$(https "$ui" /)"
 check "UI /api/health без пароля → апстрим" 502 "$(https "$ui" /api/health)"
 check "чужой SNI → обрыв рукопожатия" 000 \

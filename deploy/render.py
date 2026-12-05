@@ -35,6 +35,7 @@ HTPASSWD = re.compile(r"^[A-Za-z0-9._-]+:\$2[aby]\$\d\d\$[./A-Za-z0-9]{53}$")
 AGE = re.compile(r"^age1[02-9ac-hj-np-z]{58}$")
 EMAIL = re.compile(r"^[^@\s]+@[^@\s]+$")
 ENV_NAME = re.compile(r"^[A-Z_][A-Z0-9_]*$")
+BANK = re.compile(r"^[A-Za-z0-9_-]+$")
 
 
 def load_config(config, local):
@@ -87,6 +88,18 @@ def validate(v):
             errors.append(f"client_tokens.{name}: [A-Za-z0-9_-], не короче 32")
     if len(set(tokens.values())) != len(tokens):
         errors.append("client_tokens: токены клиентов должны различаться")
+    acl = v.get("client_acl") or {}
+    for name in sorted(set(tokens) ^ set(acl)):
+        errors.append(f"client_acl / client_tokens: клиент {name!r} есть только в одном из них")
+    for name, rule in acl.items():
+        rule = rule or {}
+        if set(rule) - {"admin", "banks", "temp_prefixes"}:
+            errors.append(f"client_acl.{name}: ключи — admin, banks, temp_prefixes")
+        if not rule.get("admin") and not rule.get("banks") and not rule.get("temp_prefixes"):
+            errors.append(f"client_acl.{name}: ни admin, ни банков")
+        for bank in (rule.get("banks") or []) + (rule.get("temp_prefixes") or []):
+            if not BANK.match(str(bank)):
+                errors.append(f"client_acl.{name}: банк или префикс {bank!r} — только [A-Za-z0-9_-]")
     if not HTPASSWD.match(v.get("ui_htpasswd") or ""):
         errors.append("ui_htpasswd: одна bcrypt-строка `htpasswd -nB <user>`")
     for op, fields in (v.get("llm_ops") or {}).items():
@@ -105,6 +118,35 @@ def validate(v):
             errors.append("backup_s3_key_id / backup_s3_secret: пусто")
     if errors:
         fail(errors)
+
+
+def edge_acl(v):
+    """Строки map nginx edge: regex по "<клиент> <метод> <путь запроса>" → 1 (пустить)
+    или 0. nginx берёт первое совпавшее regex, поэтому порядок — admin, отказ на
+    неоднозначные пути, затем разрешения. Путь — $request_uri: в API уходит он,
+    а не нормализованный $uri. Обратная косая — \\x5c: nginx в кавычках
+    превращает \\\\ в одну косую."""
+    acl = v["client_acl"]
+    admins = sorted(n for n, r in acl.items() if r.get("admin"))
+    scoped = sorted(n for n, r in acl.items() if not r.get("admin"))
+    lines = []
+    if admins:
+        lines.append((f"^({'|'.join(admins)}) ", 1))
+    # %-коды, .., // и \ в пути edge и API разбирают по-разному: не пускаем.
+    lines.append((r"^[^ ]+ [A-Z]+ [^?]*(%|\.\.|//|\x5c)", 0))
+    if scoped:
+        lines.append((rf"^({'|'.join(scoped)}) GET /(health|version|v1/version)(\?|$)", 1))
+    for name in scoped:
+        rule = acl[name]
+        for bank in rule.get("banks") or []:
+            lines += [(rf"^{name} [A-Z]+ /v1/default/banks/{bank}/", 1),
+                      (rf"^{name} (GET|PUT|PATCH) /v1/default/banks/{bank}(\?|$)", 1),
+                      (rf"^{name} [A-Z]+ /mcp/{bank}(/|\?|$)", 1)]
+        for prefix in rule.get("temp_prefixes") or []:
+            bank = prefix + "[A-Za-z0-9_-]+"
+            lines += [(rf"^{name} [A-Z]+ /v1/default/banks/{bank}(/|\?|$)", 1),
+                      (rf"^{name} [A-Z]+ /mcp/{bank}(/|\?|$)", 1)]
+    return lines
 
 
 def api_env(v):
@@ -230,6 +272,7 @@ def render(args):
     v["generated_by"] = GENERATED_BY
     v["api_env"] = api_env(v)
     v["secret_sets"] = secret_sets(v)
+    v["edge_acl"] = edge_acl(v)
     v["secret_checksums"] = {name: hashlib.sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()
                              for name, data in v["secret_sets"].items()}
     v["backup_s3_prefix"] = f'{v["host"]}/'
