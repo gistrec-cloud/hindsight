@@ -223,14 +223,25 @@ printf '{"Authorization":"Bearer %s"}\n' "$token"
 
 Подключение — `--scope local` в каждом репозитории доверенной зоны.
 `--scope user` открыл бы банк во всех проектах, включая bug-hunt, где агенты
-читают чужой код:
+читают чужой код. Это делает `clients/claude-code.sh`:
 
 ```bash
-for d in ~/Projects/infra ~/Projects/edalle/edalle-foodops; do   # доверенные репозитории
-  (cd "$d" && claude mcp add-json --scope local hindsight-gistrec \
-    '{"type":"http","url":"https://hindsight.gistrec.cloud/mcp/gistrec/","headersHelper":"/Users/<user>/Projects/agent-guard/agent-access/hindsight-mcp-headers"}')
-done
+clients/claude-code.sh enable ~/Projects/infra ~/Projects/edalle/edalle-foodops
+clients/claude-code.sh check ~/Projects/infra   # same/other/absent и доверие
 ```
+
+`enable` сначала проверяет все каталоги (внутри `UNTRUSTED` — отказ) и что
+сервер принимает `initialize` с токеном из helper, потом в каждом каталоге
+делает `claude mcp add-json --scope local hindsight-gistrec` с
+`{"type":"http","url":"https://hindsight.gistrec.cloud/mcp/gistrec/","headersHelper":"…/hindsight-mcp-headers"}`.
+Совпадающая запись не трогается, запись с тем же именем и другим значением
+заменяется. Путь к helper меняет `HINDSIGHT_MCP_HEADERS`.
+
+`headersHelper` Claude Code запускает только в каталоге, где принят диалог
+доверия к рабочей области (`projects[DIR].hasTrustDialogAccepted` в
+`~/.claude.json`). Без него сервер в `claude mcp list` падает с 401 на
+Dynamic Client Registration. Доверие принимают сами при первом интерактивном
+запуске `claude` в каталоге; скрипт его не ставит и пишет, где оно не принято.
 
 - Нельзя писать `--header "Authorization: Bearer $TOKEN"`: токен окажется в
   `ps`, в истории и открытым текстом в `~/.claude.json`.
