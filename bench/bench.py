@@ -552,8 +552,8 @@ class Bench:
         return ["## 2. Retain", "",
                 f"Исходные токены: {self.tok.method}. Порция уходит шагами не больше "
                 f"{self.a.step_tokens:,} исходных токенов: шаг отправлен → очередь пуста → stats перестали "
-                "меняться → бюджет. Следующий шаг идёт, только если потраченное плюс его прогноз по "
-                f"фактической цене прошлых шагов ×{self.a.gate_margin:g} укладывается в бюджет. "
+                "меняться → бюджет. Следующий шаг идёт, только если потраченное плюс его прогноз "
+                f"(большая из прогнозной и фактической цены) ×{self.a.gate_margin:g} укладывается в бюджет. "
                 "«До пустой очереди» — сумма по шагам от отправки до пустой очереди (retain и "
                 "consolidation), без ожидания stats; stats — разница до и после порции.", "",
                 md_table(["исходных токенов", "документов", "отправка, с", "до пустой очереди, с",
@@ -573,14 +573,14 @@ class Bench:
 
     def gate(self, step: list[dict], done_src: int):
         """Шаг retain идёт, только если потраченное плюс его прогноз ×gate_margin
-        укладывается в бюджет. Цена за исходный токен — фактическая по прошлым шагам
-        (retain и consolidation вместе), для первого шага — из прогноза."""
+        укладывается в бюджет. Цена за исходный токен — большая из прогнозной и
+        фактической по прошлым шагам (retain и consolidation вместе): запоздавшие
+        или нулевые stats не должны превращать прогноз в ноль."""
         src = sum(c["tokens"] for c in step)
+        per_token = cost({"input": FORECAST_IN_PER_1K / 1000, "output": FORECAST_OUT_PER_1K / 1000,
+                          "cached": 0}, self.price)
         if done_src:
-            per_token = (self.spent - self.retain_start_spent) / done_src
-        else:
-            per_token = cost({"input": FORECAST_IN_PER_1K / 1000, "output": FORECAST_OUT_PER_1K / 1000,
-                              "cached": 0}, self.price)
+            per_token = max(per_token, (self.spent - self.retain_start_spent) / done_src)
         est = per_token * src * self.a.gate_margin
         if self.spent + est > self.a.budget:
             raise BudgetExceeded(f"потрачено ${self.spent:.3f}, прогноз шага {src:,} токенов ${est:.3f} "
@@ -808,7 +808,7 @@ def main():
     ap.add_argument("--step-tokens", type=int, default=10_000,
                     help="шаг retain, исходных токенов: после шага — пустая очередь, stats, бюджет")
     ap.add_argument("--gate-margin", type=float, default=2.0,
-                    help="запас к прогнозу шага по фактической цене прошлых шагов")
+                    help="запас к прогнозу шага (большая из прогнозной и фактической цены прошлых шагов)")
     ap.add_argument("--force", action="store_true", help="запускать, даже если прогноз выше бюджета")
     ap.add_argument("--price-input", type=float, default=HAIKU_PRICE["input"], help="$ / 1M input")
     ap.add_argument("--price-output", type=float, default=HAIKU_PRICE["output"], help="$ / 1M output")
