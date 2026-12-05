@@ -185,9 +185,18 @@ clients/omp.sh check ~/Projects/infra      # что omp видит в катал
   ограничивает refresh одним разом в 6 часов на модель
   (`HINDSIGHT_API_MENTAL_MODEL_MIN_REFRESH_INTERVAL_SECONDS=21600` в
   `deploy/config.yaml`). Ещё дешевле создать модели самим с cron-триггером:
-  omp увидит их по `id` и не станет пересоздавать. При `scoping: global` omp
-  читает только `user-preferences`. Модели `project-conventions-<repo>` и
-  `project-decisions-<repo>` нужны только при `per-project-tagged`.
+  omp увидит их по `id` и не станет пересоздавать.
+- **Какие модели видит omp.** При `scoping: global` omp создаёт только
+  `user-preferences`, но в промпт каждой сессии кладёт все модели банка с
+  содержимым: теги в этом режиме не фильтруются. Блок отсортирован по имени,
+  у каждой модели заголовок — только её имя, а общий объём ограничен
+  `hindsight.mentalModelMaxRenderChars` (16 000 символов), сверх него модели
+  обрезаются. Поэтому в общем банке держат только модели, верные для всех
+  репозиториев. Модели `project-conventions-<repo>` и
+  `project-decisions-<repo>` уместны только при `per-project-tagged`. В
+  `global` они попали бы в сессии чужих проектов под заголовком «Project
+  Conventions» без имени проекта. Из `gistrec` их удалили 05.12, копия лежит
+  в архиве миграции.
 
 ```bash
 hs POST /v1/default/banks/gistrec/mental-models --json '{
