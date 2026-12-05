@@ -137,7 +137,7 @@ for op in "POST clone" "POST aliases" "GET aliases" "POST transfer/import" "POST
     "$(https "$api" "/v1/default/banks/$bank/${op#* }" -X "${op% *}" "${good[@]}")"
 done
 check "ACL: admin, clone" 502 "$(https "$api" "/v1/default/banks/$bank/clone" -X POST "${admin[@]}")"
-check "ACL: MCP knowledge bank (403)" 403 "$(https "$api" "/mcp/kb/$bank/" -X POST "${good[@]}")"
+check "ACL: MCP knowledge bank" 403 "$(https "$api" "/mcp/kb/$bank/" -X POST "${good[@]}")"
 for op in "POST memories" "POST memories/recall" "POST reflect" "GET operations" "GET config" \
   "GET llm-requests/stats" "PATCH mental-models/m1" "POST mental-models/m1/refresh" "DELETE documents/d1"; do
   check "ACL: ${op% *} /$bank/${op#* }" 502 "$(https "$api" "/v1/default/banks/$bank/${op#* }" -X "${op% *}" "${good[@]}")"
