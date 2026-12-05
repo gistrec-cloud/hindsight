@@ -17,10 +17,15 @@
 # account). Он не попадает ни в argv, ни в вывод: заголовок лежит в конфиге curl
 # во временном каталоге 0700 и передаётся через --config. Значения не печатаются.
 # Каждая проверка — строка «PASS|FAIL|WARN <№> <описание> <факт>»; код выхода —
-# число FAIL. Хост, имена и namespace — из deploy/config.yaml.
+# число FAIL. Хост, имена и namespace — из deploy/config.yaml. Порты снаружи
+# проверяются по ssh с port_probe_host (оттуда же из config.yaml).
+# Пустые массивы — через ${a[@]+"${a[@]}"}: macOS запускает этот скрипт
+# системным bash 3.2, где "${a[@]}" от пустого массива при set -u — ошибка.
 # TLS всегда проверяется: без --staging — системное доверие, с --staging —
 # только корни LE staging (--cacert). Проверку не отключает ничто.
 set -euo pipefail
+# Сбой вне проверок (set -e) не должен выглядеть как тихий код 1.
+trap 'echo "smoke: неожиданная ошибка в строке $LINENO" >&2' ERR
 
 here="$(cd "$(dirname "$0")" && pwd)"
 AGENT_SECRET="${AGENT_SECRET:-$HOME/Projects/agent-guard/agent-access/agent-secret}"
@@ -113,7 +118,7 @@ tls=()
 # shellcheck disable=SC2329 # вызывается из trap
 cleanup() {
   if [[ -n "$bank" ]]; then
-    curl -sS -o /dev/null --max-time 30 "${tls[@]}" --config "$work/auth" -X DELETE "$API/v1/default/banks/$bank" || true
+    curl -sS -o /dev/null --max-time 30 ${tls[@]+"${tls[@]}"} --config "$work/auth" -X DELETE "$API/v1/default/banks/$bank" || true
   fi
   rm -rf -- "$work"
 }
@@ -154,9 +159,10 @@ if ((staging)); then
 fi
 
 # Только для отчёта в проверке 10: issuer, SAN, срок. На доверие не влияет —
-# все запросы ниже проверяют цепочку сами.
+# все запросы ниже проверяют цепочку сами. s_client выходит с 1, когда цепочка
+# не проверилась (staging), но сертификат всё равно печатает.
 cert_info() { # имя → issuer|days|SAN
-  openssl s_client -connect "$1:443" -servername "$1" </dev/null 2>/dev/null |
+  { openssl s_client -connect "$1:443" -servername "$1" </dev/null 2>/dev/null || true; } |
     openssl x509 -noout -issuer -enddate -text 2>/dev/null | python3 -c '
 import sys, re, datetime, email.utils
 t = sys.stdin.read()
@@ -176,12 +182,12 @@ ui_cert="$(cert_info "$ui_host")"
 # call METHOD PATH [JSON]: тело ответа в $work/body, код в $code.
 call() {
   local m="$1" p="$2" data="${3:-}"
-  local args=(-sS --max-time 120 "${tls[@]}" --config "$work/auth" -o "$work/body" -w '%{http_code}' -X "$m")
+  local args=(-sS --max-time 120 ${tls[@]+"${tls[@]}"} --config "$work/auth" -o "$work/body" -w '%{http_code}' -X "$m")
   [[ -n "$data" ]] && args+=(-H 'Content-Type: application/json' --data-binary @-)
   code="$(printf '%s' "$data" | curl "${args[@]}" "$API$p" || true)"
 }
 jq_body() { jq -r "$1" <"$work/body" 2>/dev/null || true; }
-code_of() { curl -s -o /dev/null -w '%{http_code}' --max-time 20 "${tls[@]}" "$@" || true; }
+code_of() { curl -s -o /dev/null -w '%{http_code}' --max-time 20 ${tls[@]+"${tls[@]}"} "$@" || true; }
 
 # ── 2. авторизация ──
 c="$(code_of "$API/health")"; check 2.1 "без токена → 401" "$c" "$([[ $c == 401 ]] && echo 0 || echo 1)"
@@ -197,22 +203,33 @@ for p in metrics docs openapi.json redoc; do
 done
 
 # ── 4. порты на всех публичных адресах хоста ──
+# Снаружи — с другого хоста по ssh: с Mac за TUN-прокси connect проходит на
+# любой порт. Порт 1 — контроль: открыт → проба недостоверна.
+probe="$(conf port_probe_host)"
 edge_ip="$(curl -fsS --max-time 10 -H 'accept: application/dns-json' \
-  "https://dns.google/resolve?name=$(conf edge_dns_name)&type=A" | jq -r '[.Answer[]?|select(.type==1)|.data][0] // empty')"
+  "https://dns.google/resolve?name=$(conf edge_dns_name)&type=A" | jq -r '[.Answer[]?|select(.type==1)|.data][0] // empty' || true)"
 addrs="$( { echo "$edge_ip"; remote "ip -4 -o addr show scope global" | awk '{sub(/\/.*/, "", $4); print $4}'; } |
   python3 -c 'import ipaddress,sys; print("\n".join(sorted({a for a in sys.stdin.read().split() if ipaddress.ip_address(a).is_global})))')"
-for ip in $addrs; do
-  for port in 31888 5432 6443 10250; do
-    if nc -z -G 3 "$ip" "$port" 2>/dev/null; then
-      case "$port" in
-        31888 | 5432) fail 4 "порт $port снаружи закрыт" "$ip:$port открыт" ;;
-        *) warn 4 "порт $port (k3s, был до Hindsight)" "$ip:$port открыт" ;;
-      esac
-    else
-      pass 4 "порт $port снаружи закрыт" "$ip:$port"
-    fi
+# shellcheck disable=SC2086 # адреса — отдельными аргументами
+probe_out="$(ssh -o BatchMode=yes "$probe" bash -s -- $addrs <<'EOF' || true
+for ip in "$@"; do
+  for p in 1 31888 5432 6443 10250; do
+    if timeout 3 bash -c "</dev/tcp/$ip/$p" 2>/dev/null; then echo "$ip $p open"; else echo "$ip $p closed"; fi
   done
 done
+EOF
+)"
+[[ -n "$probe_out" ]] || fail 4 "порты снаружи" "нет ответа от $probe (адреса: ${addrs//$'\n'/ })"
+while read -r ip port state; do
+  [[ -n "$ip" ]] || continue
+  case "$port $state" in
+    "1 open") fail 4 "контроль: порт 1 закрыт" "$ip:1 открыт с $probe — проба недостоверна" ;;
+    "1 closed") ;;
+    "31888 open" | "5432 open") fail 4 "порт $port снаружи закрыт" "$ip:$port открыт (с $probe)" ;;
+    *" open") warn 4 "порт $port (k3s, был до Hindsight)" "$ip:$port открыт (с $probe)" ;;
+    *) pass 4 "порт $port снаружи закрыт" "$ip:$port (с $probe)" ;;
+  esac
+done <<<"$probe_out"
 
 # ── 5–7, 8.1. банк smoke: retain, recall, reflect, stats, MCP ──
 bank="smoke-$(date +%Y%m%d-%H%M%S)"
@@ -259,13 +276,13 @@ check 6.2 "llm-requests/stats растёт" "запросы|входные то�
 mcp() { # JSON → тело (SSE или JSON) в $work/mcp, заголовки в $work/mcph
   local extra=()
   [[ -n "${mcp_sid:-}" ]] && extra=(-H "Mcp-Session-Id: $mcp_sid")
-  printf '%s' "$1" | curl -sS --max-time 60 "${tls[@]}" --config "$work/auth" "${extra[@]}" \
+  printf '%s' "$1" | curl -sS --max-time 60 ${tls[@]+"${tls[@]}"} --config "$work/auth" ${extra[@]+"${extra[@]}"} \
     -H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream' \
     -D "$work/mcph" -o "$work/mcp" --data-binary @- "$API/mcp/$bank/" || true
 }
 mcp_sid=""
 mcp '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"hindsight-smoke","version":"1"}}}'
-mcp_sid="$(awk 'tolower($1)=="mcp-session-id:" {gsub("\r",""); print $2}' "$work/mcph")"
+mcp_sid="$(awk 'tolower($1)=="mcp-session-id:" {gsub("\r",""); print $2}' "$work/mcph" 2>/dev/null || true)"
 mcp '{"jsonrpc":"2.0","method":"notifications/initialized"}'
 mcp '{"jsonrpc":"2.0","id":2,"method":"tools/list"}'
 tools="$(python3 -c '
@@ -276,12 +293,12 @@ for m in msgs:
     try: d = json.loads(m)
     except ValueError: continue
     if d.get("id") == 2: print(len(d.get("result", {}).get("tools", [])))
-' "$work/mcp" 2>/dev/null)"
+' "$work/mcp" 2>/dev/null || true)"
 check 7 "MCP tools/list" "${tools:-0} tools" "$([[ ${tools:-0} -gt 0 ]] && echo 0 || echo 1)"
 
 # ── 8. лимиты edge ──
 head -c $((40 * 1024 * 1024)) /dev/zero >"$work/big"
-c="$(curl -s -o /dev/null -w '%{http_code}' --max-time 60 "${tls[@]}" --config "$work/auth" \
+c="$(curl -s -o /dev/null -w '%{http_code}' --max-time 60 ${tls[@]+"${tls[@]}"} --config "$work/auth" \
   -H 'Content-Type: application/json' --data-binary @"$work/big" "$API/v1/default/banks/$bank/memories" || true)"
 rm -f "$work/big"
 check 8.1 "POST 40 MB → 413" "$c" "$([[ $c == 413 ]] && echo 0 || echo 1)"
@@ -290,7 +307,7 @@ check 8.1 "POST 40 MB → 413" "$c" "$([[ $c == 413 ]] && echo 0 || echo 1)"
 # токеном. Без токена 429 не будет: `return 401` в nginx срабатывает в фазе
 # rewrite, раньше limit_req.
 for _ in $(seq 250); do printf 'url = "%s/health"\noutput = "/dev/null"\n' "$API"; done >"$work/burst"
-codes="$(curl -s -Z --parallel-max 60 "${tls[@]}" --config "$work/auth" --config "$work/burst" -w '%{http_code}\n' || true)"
+codes="$(curl -s -Z --parallel-max 60 ${tls[@]+"${tls[@]}"} --config "$work/auth" --config "$work/burst" -w '%{http_code}\n' || true)"
 n429="$(grep -c '^429$' <<<"$codes" || true)"
 check 8.2 "серия запросов → 429" "$n429 из 250" "$([[ $n429 -gt 0 ]] && echo 0 || echo 1)"
 sleep 10
