@@ -12,6 +12,9 @@ edge_dns_name: germany-02.vps.gistrec.cloud
 # Адрес в меше (WireGuard) — с этого интерфейса на хосте: hostPort API для
 # парента netdata.
 mesh_interface: wg-fleet
+# ssh-алиас хоста вне germany-02, с которого deploy/smoke.sh проверяет порты
+# на публичных адресах: с Mac за TUN-прокси connect проходит на любой порт.
+port_probe_host: russia-03
 
 # ── Образы: только по digest (render.py проверяет). Апгрейд = новый digest,
 # перед ним pg_dump — отката схемы у Hindsight нет (docs/operations.md). ──
