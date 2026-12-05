@@ -204,32 +204,60 @@ done
 
 # ── 4. порты на всех публичных адресах хоста ──
 # Снаружи — с другого хоста по ssh: с Mac за TUN-прокси connect проходит на
-# любой порт. Порт 1 — контроль: открыт → проба недостоверна.
+# любой порт. Наблюдению верим, только если ssh завершился с 0, на каждую пару
+# адрес:порт ровно один ответ open/closed, порт 1 закрыт, а 443 на адресе edge
+# открыт. Иначе — один FAIL «проба недостоверна» вместо ложных PASS.
 probe="$(conf port_probe_host)"
-edge_ip="$(curl -fsS --max-time 10 -H 'accept: application/dns-json' \
-  "https://dns.google/resolve?name=$(conf edge_dns_name)&type=A" | jq -r '[.Answer[]?|select(.type==1)|.data][0] // empty' || true)"
+edge_name="$(conf edge_dns_name)"
+edge_ip=""
+for doh in https://dns.google/resolve https://cloudflare-dns.com/dns-query; do
+  edge_ip="$(curl -fsS --max-time 10 -H 'accept: application/dns-json' "$doh?name=$edge_name&type=A" |
+    jq -r '[.Answer[]?|select(.type==1)|.data][0] // empty' 2>/dev/null || true)"
+  [[ -z "$edge_ip" ]] || break
+done
 addrs="$( { echo "$edge_ip"; remote "ip -4 -o addr show scope global" | awk '{sub(/\/.*/, "", $4); print $4}'; } |
   python3 -c 'import ipaddress,sys; print("\n".join(sorted({a for a in sys.stdin.read().split() if ipaddress.ip_address(a).is_global})))')"
-# shellcheck disable=SC2086 # адреса — отдельными аргументами
-probe_out="$(ssh -o BatchMode=yes "$probe" bash -s -- $addrs <<'EOF' || true
+ports="1 443 31888 5432 6443 10250"
+# Скрипт пробы уходит в stdin ssh строкой: heredoc внутри $(...) bash 3.2
+# разбирает неверно (раскрывает переменные тела). Код 0 — соединение, 1 — отказ,
+# 124 — таймаут (фильтр); прочее (нет timeout или bash) — ошибка, не «закрыт».
+# shellcheck disable=SC2016 # переменные раскрывает удалённый bash
+probe_script='ports="$1"
+shift
 for ip in "$@"; do
-  for p in 1 31888 5432 6443 10250; do
-    if timeout 3 bash -c "</dev/tcp/$ip/$p" 2>/dev/null; then echo "$ip $p open"; else echo "$ip $p closed"; fi
+  for p in $ports; do
+    timeout 3 bash -c "</dev/tcp/$ip/$p" 2>/dev/null
+    case $? in 0) s=open ;; 1 | 124) s=closed ;; *) s=error ;; esac
+    echo "$ip $p $s"
+  done
+done'
+probe_rc=0
+# shellcheck disable=SC2086 # адреса — отдельными аргументами
+probe_out="$(printf '%s\n' "$probe_script" |
+  ssh -o BatchMode=yes -o ConnectTimeout=15 "$probe" bash -s -- "'$ports'" $addrs)" || probe_rc=$?
+why=()
+((probe_rc == 0)) || why+=("ssh $probe: код $probe_rc")
+[[ -n "$edge_ip" && $'\n'"$addrs"$'\n' == *$'\n'"$edge_ip"$'\n'* ]] || why+=("адрес edge «$edge_ip» не среди адресов хоста")
+for ip in $addrs; do
+  for p in $ports; do
+    n="$(awk -v i="$ip" -v p="$p" '$1 == i && $2 == p && ($3 == "open" || $3 == "closed")' <<<"$probe_out" | wc -l | tr -d ' ')"
+    [[ "$n" == 1 ]] || why+=("$ip:$p ответов open/closed: $n")
   done
 done
-EOF
-)"
-[[ -n "$probe_out" ]] || fail 4 "порты снаружи" "нет ответа от $probe (адреса: ${addrs//$'\n'/ })"
-while read -r ip port state; do
-  [[ -n "$ip" ]] || continue
-  case "$port $state" in
-    "1 open") fail 4 "контроль: порт 1 закрыт" "$ip:1 открыт с $probe — проба недостоверна" ;;
-    "1 closed") ;;
-    "31888 open" | "5432 open") fail 4 "порт $port снаружи закрыт" "$ip:$port открыт (с $probe)" ;;
-    *" open") warn 4 "порт $port (k3s, был до Hindsight)" "$ip:$port открыт (с $probe)" ;;
-    *) pass 4 "порт $port снаружи закрыт" "$ip:$port (с $probe)" ;;
-  esac
-done <<<"$probe_out"
+[[ "$(awk '$2 == 1 && $3 == "open"' <<<"$probe_out")" == "" ]] || why+=("контроль: порт 1 открыт")
+[[ "$(awk -v i="$edge_ip" '$1 == i && $2 == 443 && $3 == "open"' <<<"$probe_out")" != "" ]] || why+=("контроль: $edge_ip:443 не открыт")
+if ((${#why[@]})); then
+  fail 4 "проба портов с $probe недостоверна" "$(printf '%s; ' "${why[@]}")"
+else
+  while read -r ip port state; do
+    case "$port $state" in
+      "1 "* | "443 "*) ;;
+      "31888 open" | "5432 open") fail 4 "порт $port снаружи закрыт" "$ip:$port открыт (с $probe)" ;;
+      *" open") warn 4 "порт $port (k3s, был до Hindsight)" "$ip:$port открыт (с $probe)" ;;
+      *) pass 4 "порт $port снаружи закрыт" "$ip:$port (с $probe)" ;;
+    esac
+  done <<<"$probe_out"
+fi
 
 # ── 5–7, 8.1. банк smoke: retain, recall, reflect, stats, MCP ──
 bank="smoke-$(date +%Y%m%d-%H%M%S)"
