@@ -7,6 +7,20 @@ LLM при импорте не вызывается.
 ровно `1`. В Hindsight 1.3.0 и 1.3.1 это `1`, поэтому архив Cloud 1.3.x
 импортируется в 1.3.1.
 
+Шаги 3–6 делает скрипт. Ключ Cloud он берёт из `~/.omp/agent/.env`, админский
+токен сервера — через `op read` с Touch ID:
+
+```bash
+deploy/migrate-from-cloud.sh --from edalle --to gistrec
+```
+
+- Имя банка здесь может отличаться от имени в Cloud: `edalle` становится общим
+  банком доверенной зоны `gistrec` ([clients.md](clients.md#omp)). В ручных
+  командах ниже `<bank>` в шагах 3–4 — имя в Cloud, в шагах 5–6 — имя здесь.
+- Архив, ответы Cloud и результаты сверки остаются в
+  `~/hindsight-migration-<банк>-<время>/`.
+- Ручные команды нужны, если скрипт остановился.
+
 ## 1. Подготовка
 
 1. Сервер развёрнут ([operations.md](operations.md#первый-деплой)).
@@ -115,8 +129,10 @@ done
    `omp-mac`.
    - Переменная одна на все репозитории, поэтому все репо банка
      переключаются одним заходом.
-2. В каждом `<repo>/.omp/config.yml` заменить `apiUrl: https://api.hindsight.ai`
-   на `apiUrl: https://hindsight.gistrec.cloud`.
+2. Общие настройки omp лежат в `~/.omp/agent/config.yml`
+   ([clients.md](clients.md#omp)). Из `<repo>/.omp/config.yml` нужно убрать
+   `memory.backend` и блок `hindsight:` со старыми `apiUrl`, `bankId` и
+   `scoping`: настройки репозитория перекрывают общие.
 3. Первый запуск omp:
    - recall на первом ходе возвращает факты;
    - при `hindsight.debug: true` в логе нет `createMentalModel failed`;
