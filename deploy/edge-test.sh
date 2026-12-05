@@ -69,10 +69,10 @@ check() { # описание ожидание факт
   fi
 }
 
-# ── nginx ──
-docker run --rm "${hardening[@]}" "${hosts[@]}" "${mounts[@]}" "$edge_image" nginx -t -c /etc/edge/nginx.conf
-docker run -d --name "$run-nginx" "${hardening[@]}" "${hosts[@]}" "${mounts[@]}" \
-  -p 127.0.0.1::8080 -p 127.0.0.1::8443 "$edge_image" nginx -c /etc/edge/nginx.conf -g 'daemon off;' >/dev/null
+# ── nginx ── `command:` пода заменяет entrypoint образа: docker-entrypoint.sh не запускается.
+docker run --rm "${hardening[@]}" "${hosts[@]}" "${mounts[@]}" --entrypoint nginx "$edge_image" -t -c /etc/edge/nginx.conf
+docker run -d --name "$run-nginx" "${hardening[@]}" "${hosts[@]}" "${mounts[@]}" -p 127.0.0.1::8080 -p 127.0.0.1::8443 \
+  --entrypoint nginx "$edge_image" -c /etc/edge/nginx.conf -g 'daemon off;' >/dev/null
 p80="$(docker port "$run-nginx" 8080/tcp | head -1)"
 p443="$(docker port "$run-nginx" 8443/tcp | head -1)"
 p80="${p80##*:}" p443="${p443##*:}"
