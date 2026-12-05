@@ -115,15 +115,25 @@ clients/omp.sh check ~/Projects/infra      # что omp видит в катал
   меняет.
 - **`enable DIR…`** сначала проверяет все каталоги и отказывает, ничего не
   меняя, если каталог лежит внутри недоверенной зоны (`UNTRUSTED`, bug-hunt)
-  или его `.omp/config.yml` смешивает `memory`/`hindsight` с другими ключами.
+  или его `.omp/config.yml` нельзя безопасно поправить. Файл разбирается как
+  YAML (PyYAML):
+  - нет файла, пустой или только комментарии — блок `memory` дописывается;
+  - известный старый блок Cloud (`memory.backend`, `hindsight.apiUrl`/`bankId`/
+    `scoping`/`globalScope`) заменяется целиком, иначе его `hindsight.*`
+    перекрыли бы общие;
+  - словарь без `memory`/`hindsight` — блок дописывается к тексту, комментарии
+    и формат сохраняются;
+  - всё остальное — отказ: не YAML, несколько документов, не словарь,
+    `memory`/`hindsight` вместе с другими ключами. Результат правки
+    разбирается заново и сравнивается с ожидаемым, поэтому flow-стиль тоже
+    даёт отказ, а не порчу файла.
+
   Потом пишет:
   - в общий `~/.omp/agent/config.yml` через `omp config set` настройки
     `hindsight.*` (банк `gistrec`, `scoping: global`, `mentalModelAutoSeed:
     false`, таймауты под реранкер на CPU; список — `SETTINGS` в скрипте);
-  - в `DIR/.omp/config.yml` — `memory.backend: hindsight`. Файл только из
-    `memory`/`hindsight` (старый блок Cloud) заменяется целиком, иначе его
-    `hindsight.*` перекрыли бы общие. `.omp/` добавляется в `info/exclude`
-    репозитория.
+  - в `DIR/.omp/config.yml` — `memory.backend: hindsight`, а `.omp/` в
+    `info/exclude` репозитория.
 
 Почему по репозиториям, а не общим `memory.backend: hindsight` с исключением
 для bug-hunt: omp читает проектный `.omp/config.yml` только из каталога запуска,

@@ -83,24 +83,73 @@ cmd_token() {
   echo "==> $ENV_FILE: HINDSIGHT_API_TOKEN = omp-mac${cur:+, прежнее значение — HINDSIGHT_CLOUD_API_TOKEN}"
 }
 
-top_keys() { { grep -E '^[A-Za-z_][A-Za-z0-9_]*:' "$1" || true; } | cut -d: -f1 | sort -u; }
+# plan_config FILE [OUT] — текст FILE с memory.backend: hindsight; без OUT только
+# проверка. Разбор структурный (PyYAML), всё непонятное — отказ без записи:
+# - нет файла, пустой или только комментарии — блок memory дописывается;
+# - известный старый блок Cloud (memory.backend, hindsight.apiUrl/bankId/
+#   scoping/globalScope) заменяется целиком, иначе его hindsight.* перекрыли бы
+#   общий конфиг;
+# - словарь без memory/hindsight — блок дописывается к тексту (комментарии и
+#   формат сохраняются).
+# Результат всегда разбирается заново и сравнивается с ожидаемым словарём.
+plan_config() {
+  python3 - "$@" <<'EOF'
+import sys
+from pathlib import Path
+
+import yaml
+
+src, out = Path(sys.argv[1]), (sys.argv[2] if len(sys.argv) > 2 else None)
+BLOCK = "memory:\n  backend: hindsight\n"
+OLD = {"memory": {"backend"}, "hindsight": {"apiUrl", "bankId", "scoping", "globalScope"}}
+
+
+def fail(msg):
+    sys.exit(f"omp.sh: {src}: {msg}, поправить вручную")
+
+
+text = src.read_text() if src.exists() else ""
+try:
+    data = yaml.safe_load(text)
+except yaml.YAMLError as e:
+    fail(f"не разбирается как YAML ({type(e).__name__})")
+append = text + ("" if not text or text.endswith("\n") else "\n") + BLOCK
+if data is None:
+    new, want = append, {"memory": {"backend": "hindsight"}}
+elif not isinstance(data, dict):
+    fail("верхний уровень не словарь")
+elif set(data) <= set(OLD):
+    for key, value in data.items():
+        if not isinstance(value, dict) or not set(value) <= OLD[key]:
+            fail(f"в {key} не только {', '.join(sorted(OLD[key]))}")
+    new, want = BLOCK, {"memory": {"backend": "hindsight"}}
+elif data.get("memory") == {"backend": "hindsight"} and "hindsight" not in data:
+    new, want = text, data  # уже включено
+elif "memory" in data or "hindsight" in data:
+    fail("memory/hindsight вместе с другими ключами")
+else:
+    new, want = append, dict(data, memory={"backend": "hindsight"})
+try:
+    ok = yaml.safe_load(new) == want
+except yaml.YAMLError:
+    ok = False
+if not ok:
+    fail("после правки разбор не совпал с ожидаемым (flow-стиль или отступы?)")
+if out:
+    Path(out).write_text(new)
+EOF
+}
 
 # Абсолютный путь DIR, если в него можно включить память; иначе выход.
 check_dir() {
-  local dir u f keys other
+  local dir u
   dir="$(cd "$1" 2>/dev/null && pwd -P)" || die "нет каталога $1"
   for u in "${UNTRUSTED[@]}"; do
     u="$(cd "$u" 2>/dev/null && pwd -P)" || continue
     [[ $dir == "$u" || $dir == "$u"/* ]] && die "$dir внутри недоверенной зоны $u"
   done
-  f="$dir/.omp/config.yml"
-  if [[ -e $f ]]; then
-    keys="$(top_keys "$f")"
-    other="$(grep -vxE 'memory|hindsight' <<<"$keys" || true)"
-    if [[ -n $other ]] && grep -qxE 'memory|hindsight' <<<"$keys"; then
-      die "$f: кроме memory/hindsight есть $(tr '\n' ' ' <<<"$other")— поправить вручную"
-    fi
-  fi
+  # Явный exit: внутри $(…) bash 3.2 не наследует set -e.
+  plan_config "$dir/.omp/config.yml" || exit 1
   printf '%s' "$dir"
 }
 
@@ -108,13 +157,7 @@ write_dir() {
   local dir=$1 f="$1/.omp/config.yml" tmp exclude
   mkdir -p "$dir/.omp"
   tmp="$(mktemp "$f.XXXXXX")"
-  # Файл только из memory/hindsight (старый блок Cloud) заменяется целиком, иначе
-  # его hindsight.* перекрыли бы общий конфиг. С другими ключами — дописывается memory.
-  if [[ -e $f ]] && grep -qvxE 'memory|hindsight' <<<"$(top_keys "$f")"; then
-    cat "$f" >"$tmp"
-    [[ -z $(tail -c 1 "$f") ]] || echo >>"$tmp"
-  fi
-  printf 'memory:\n  backend: hindsight\n' >>"$tmp"
+  plan_config "$f" "$tmp" || { rm -f "$tmp"; exit 1; }
   mv "$tmp" "$f"
   if git -C "$dir" rev-parse --git-dir >/dev/null 2>&1 && ! git -C "$dir" check-ignore -q .omp/config.yml; then
     exclude="$(git -C "$dir" rev-parse --git-path info/exclude)"
@@ -129,6 +172,7 @@ cmd_enable() {
   local kv dirs=()
   (($#)) || die "нужен хотя бы один каталог: clients/omp.sh enable DIR…"
   [[ $(env_token) == "$(omp_token)" ]] || die "в $ENV_FILE не токен omp-mac: сначала clients/omp.sh token"
+  python3 -c 'import yaml' 2>/dev/null || die "нужен python3 с PyYAML"
   # Сначала проверяются все каталоги: при отказе ничего не изменено.
   for kv; do dirs+=("$(check_dir "$kv")"); done
   echo "==> общий конфиг: hindsight.*"
