@@ -167,24 +167,24 @@ memory:
   ограничивает refresh одним разом в 6 часов на модель
   (`HINDSIGHT_API_MENTAL_MODEL_MIN_REFRESH_INTERVAL_SECONDS=21600` в
   `deploy/config.yaml`). Ещё дешевле создать модели самим с cron-триггером:
-  omp увидит их по `id` и не станет пересоздавать.
+  omp увидит их по `id` и не станет пересоздавать. При `scoping: global` omp
+  читает только `user-preferences`. Модели `project-conventions-<repo>` и
+  `project-decisions-<repo>` нужны только при `per-project-tagged`.
 
 ```bash
-for kind in conventions decisions; do
-  hs POST /v1/default/banks/<bank>/mental-models --json "$(jq -n --arg k "$kind" --arg r <repo> '{
-    id: ("project-" + $k + "-" + $r),
-    name: (if $k == "conventions" then "Project conventions" else "Project decisions" end),
-    source_query: (if $k == "conventions" then "What coding conventions, tooling and workflow rules does this project follow?" else "What significant technical decisions were made in this project and why?" end),
-    tags: ["project:" + $r],
-    max_tokens: 4096,
-    trigger: {mode: "delta", refresh_after_consolidation: false, refresh_cron: "0 4 * * *"}
-  }')"
-done
+hs POST /v1/default/banks/gistrec/mental-models --json '{
+  "id": "user-preferences",
+  "name": "User Preferences",
+  "source_query": "What does the user prefer in coding style, tooling, communication, and review? Capture only durable preferences expressed across sessions, not one-off requests.",
+  "max_tokens": 4096,
+  "trigger": {"mode": "delta", "refresh_after_consolidation": false, "refresh_cron": "0 4 * * *"}
+}'
 ```
 
 Существующую модель переводят на расписание через
-`PATCH /v1/default/banks/<bank>/mental-models/<id>` с тем же `trigger`. Тик cron
-без новых фактов сервер пропускает. Самый дешёвый вариант —
+`PATCH /v1/default/banks/<bank>/mental-models/<id>` с тем же `trigger`
+(`deploy/migrate-from-cloud.sh` делает это для всех перенесённых моделей). Тик
+cron без новых фактов сервер пропускает. Самый дешёвый вариант —
 `mentalModelsEnabled: false`: recall при этом продолжает работать.
 
 ## Claude Code
@@ -192,36 +192,34 @@ done
 ### MCP напрямую (без хуков и авто-retain)
 
 Hindsight отдаёт MCP по Streamable HTTP на `/mcp/<bank>/`, по одному банку на
-подключение. Токен лучше отдавать через `headersHelper`: тогда он не лежит ни в
-одном файле.
-
-Скрипт хранится рядом с `agent-secret` в `~/Projects/agent-guard/agent-access/`,
-chmod 700:
+подключение. Токен отдаёт `headersHelper`, поэтому он не лежит ни в одном
+файле. Скрипт `hindsight-mcp-headers` лежит рядом с `agent-secret` в
+`~/Projects/agent-guard/agent-access/`:
 
 ```sh
 #!/bin/sh
-# headersHelper для MCP Hindsight: JSON с заголовками в stdout
 set -eu
 token=$("$(dirname "$0")/agent-secret" 'op://Agent Access/hindsight-clients/claude-code')
 printf '{"Authorization":"Bearer %s"}\n' "$token"
 ```
 
+Подключение — `--scope local` в каждом репозитории доверенной зоны.
+`--scope user` открыл бы банк во всех проектах, включая bug-hunt, где агенты
+читают чужой код:
+
 ```bash
-claude mcp add-json --scope user hindsight-<bank> \
-  '{"type":"http","url":"https://hindsight.gistrec.cloud/mcp/<bank>/","headersHelper":"/абсолютный/путь/hindsight-mcp-headers"}'
+for d in ~/Projects/infra ~/Projects/edalle/edalle-foodops; do   # доверенные репозитории
+  (cd "$d" && claude mcp add-json --scope local hindsight-gistrec \
+    '{"type":"http","url":"https://hindsight.gistrec.cloud/mcp/gistrec/","headersHelper":"/Users/<user>/Projects/agent-guard/agent-access/hindsight-mcp-headers"}')
+done
 ```
 
-Нельзя писать `--header "Authorization: Bearer $TOKEN"`: токен окажется в `ps`,
-в истории и открытым текстом в `~/.claude.json`.
-
-MCP-инструменты принимают `tags` и `tags_match`, но сами их не ставят. Чтобы
-записи совпадали с omp, в `CLAUDE.md` репозитория нужно правило:
-
-```markdown
-## Память (Hindsight, MCP hindsight-<bank>)
-- retain: всегда передавай tags: ["project:<repo>"]; без тега только факты, общие для продукта.
-- recall/reflect: tags: ["project:<repo>"], tags_match: "any".
-```
+- Нельзя писать `--header "Authorization: Bearer $TOKEN"`: токен окажется в
+  `ps`, в истории и открытым текстом в `~/.claude.json`.
+- Теги не нужны. omp в `scoping: global` пишет без тегов, recall ищет по всему
+  банку, и Claude Code делает так же.
+- Набор инструментов задаёт сервер (`mcp_enabled_tools`): без `update_bank`,
+  `delete_bank`, `clear_memories` и страниц.
 
 ### Плагин `@vectorize-io/hindsight-coding-agents` (хуки и авто-retain)
 
@@ -238,11 +236,11 @@ npx @vectorize-io/hindsight-coding-agents install claude-code \
   "apiUrl": "https://hindsight.gistrec.cloud",
   "apiToken": "<токен claude-code>",   // не через HINDSIGHT_API_TOKEN: это имя читает omp
   "optInOnly": true,
-  "optInPaths": ["~/Projects/<product>"],
-  "mapPathToBank": { "/Users/<user>/Projects/<product>": "<bank>" },
-  "retainTags": ["project:{gitProject}"],
-  "recallTags": ["project:{gitProject}"],
-  "recallTagsMatch": "any",
+  "optInPaths": ["~/Projects/infra", "~/Projects/edalle"],   // только доверенные каталоги, не ~/Projects (bug-hunt)
+  "mapPathToBank": {
+    "/Users/<user>/Projects/infra": "gistrec",
+    "/Users/<user>/Projects/edalle": "gistrec"
+  },
   "autoInject": "recall",               // без LLM на первом промпте
   "autoSeed": false,
   "gitIngest": "none",
@@ -260,8 +258,8 @@ npx @vectorize-io/hindsight-coding-agents install claude-code \
 
 Особенности:
 
-- `{gitProject}` не приводится к нижнему регистру, а omp приводит. Имена
-  репозиториев лучше держать в нижнем регистре.
+- Без `retainTags` и `recallTags` записи идут без тегов, как у omp в
+  `scoping: global`.
 - Каждый Stop хука пишет сессию обратно. Это тот же класс расходов, что
   `autoRetain` у omp.
 
