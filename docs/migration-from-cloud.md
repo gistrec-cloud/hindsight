@@ -134,14 +134,13 @@ done
 
 ## 7. Переключение клиентов
 
-1. `~/.omp/agent/.env`: `HINDSIGHT_API_TOKEN` заменить на токен клиента
-   `omp-mac`.
-   - Переменная одна на все репозитории, поэтому все репо банка
-     переключаются одним заходом.
-2. Общие настройки omp лежат в `~/.omp/agent/config.yml`
-   ([clients.md](clients.md#omp)). Из `<repo>/.omp/config.yml` нужно убрать
-   `memory.backend` и блок `hindsight:` со старыми `apiUrl`, `bankId` и
-   `scoping`: настройки репозитория перекрывают общие.
+1. `clients/omp.sh token`: `HINDSIGHT_API_TOKEN` в `~/.omp/agent/.env`
+   становится токеном клиента `omp-mac`, ключ Cloud сохраняется как
+   `HINDSIGHT_CLOUD_API_TOKEN` (для отката). Переменная одна на все
+   репозитории.
+2. `clients/omp.sh enable <repo>…` для репозиториев банка
+   ([clients.md](clients.md#omp)). Старый блок Cloud в `<repo>/.omp/config.yml`
+   заменяется на `memory.backend: hindsight`, остальные настройки — общие.
 3. Первый запуск omp:
    - recall на первом ходе возвращает факты;
    - при `hindsight.debug: true` в логе нет `createMentalModel failed`;

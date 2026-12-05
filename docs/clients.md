@@ -99,11 +99,40 @@ account'ом без Touch ID. Это делают два скрипта поль
   `async: true`. Если сервер недоступен, записи ложатся в outbox
   `~/.omp/agent/hindsight-outbox/`, а `/memory enqueue` досылает их.
 
-`~/.omp/agent/.env` (chmod 600):
+Настройку делает `clients/omp.sh`. Его запускает пользователь: агенту закрыты
+`~/.omp/agent/.env` и каталоги `.omp/`.
 
-```dotenv
-HINDSIGHT_API_TOKEN=<токен клиента omp-mac: agent-secret 'op://Agent Access/hindsight-clients/omp-mac'>
+```bash
+clients/omp.sh token                       # токен omp-mac в ~/.omp/agent/.env
+clients/omp.sh enable ~/Projects/infra …   # память в этих репозиториях → банк gistrec
+clients/omp.sh check ~/Projects/infra      # что omp видит в каталоге
 ```
+
+- **`token`** записывает в `~/.omp/agent/.env` (chmod 600)
+  `HINDSIGHT_API_TOKEN` — токен клиента `omp-mac` из «Agent Access». Прежнее
+  значение (ключ Cloud) остаётся как `HINDSIGHT_CLOUD_API_TOKEN`. Новый файл
+  подменяет старый, только если проверки прошли. Повторный запуск ничего не
+  меняет.
+- **`enable DIR…`** сначала проверяет все каталоги и отказывает, ничего не
+  меняя, если каталог лежит внутри недоверенной зоны (`UNTRUSTED`, bug-hunt)
+  или его `.omp/config.yml` смешивает `memory`/`hindsight` с другими ключами.
+  Потом пишет:
+  - в общий `~/.omp/agent/config.yml` через `omp config set` настройки
+    `hindsight.*` (банк `gistrec`, `scoping: global`, `mentalModelAutoSeed:
+    false`, таймауты под реранкер на CPU; список — `SETTINGS` в скрипте);
+  - в `DIR/.omp/config.yml` — `memory.backend: hindsight`. Файл только из
+    `memory`/`hindsight` (старый блок Cloud) заменяется целиком, иначе его
+    `hindsight.*` перекрыли бы общие. `.omp/` добавляется в `info/exclude`
+    репозитория.
+
+Почему по репозиториям, а не общим `memory.backend: hindsight` с исключением
+для bug-hunt: omp читает проектный `.omp/config.yml` только из каталога запуска,
+не поднимаясь к корню. Исключение в `bug-hunt/.omp/` не действует ни в его
+подкаталогах, ни в склонированных туда чужих репозиториях, и сессия там писала
+бы в доверенный банк. Включение по репозиториям ошибается в безопасную сторону:
+каталог без своего `memory.backend` (подкаталог, worktree, незнакомый
+репозиторий) остаётся на общем бэкенде (mnemopi). Токен доверенного банка в
+`.env` от этого не изолирован (см. права в начале).
 
 Если omp подключает Hindsight как MCP-сервер, токен не нужно хранить в файле:
 значение заголовка задаётся командой
@@ -113,34 +142,6 @@ HINDSIGHT_API_TOKEN=<токен клиента omp-mac: agent-secret 'op://Agent
 В `.env` не должно быть `HINDSIGHT_API_URL`, `HINDSIGHT_BANK_ID` и
 `HINDSIGHT_SCOPING`. Переменная окружения перекрывает `config.yml`, и все
 репозитории разом уехали бы на один URL и банк.
-
-`~/.omp/agent/config.yml` — общие настройки всех репозиториев доверенной зоны:
-
-```yaml
-memory:
-  backend: hindsight
-hindsight:
-  apiUrl: https://hindsight.gistrec.cloud
-  bankId: gistrec
-  scoping: global            # без тегов каталога, см. ниже
-  retainMode: full-session
-  retainEveryNTurns: 3
-  recallBudget: mid
-  recallMaxTokens: 1024
-  recallTimeoutMs: 30000     # реранкер на CPU
-  reflectTimeoutMs: 120000
-  mentalModelsEnabled: true
-  mentalModelAutoSeed: false # модели создаются вручную, с cron-триггером (ниже)
-```
-
-Репозиторий другой зоны доверия (bug-hunt: агенты читают чужой код) переключает
-бэкенд обратно в своём `<repo>/.omp/config.yml`. Токена доверенного банка у
-такой зоны быть не должно (см. права в начале):
-
-```yaml
-memory:
-  backend: mnemopi
-```
 
 Почему `global`, а не `per-project-tagged`:
 
