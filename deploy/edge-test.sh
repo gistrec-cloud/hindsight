@@ -128,6 +128,20 @@ check "ACL: временный банк agent" 502 "$(https "$api" /v1/default/b
 check "ACL: временный банк не для omp-mac" 403 "$(https "$api" /v1/default/banks/bench-20261205-1 -X DELETE "${omp[@]}")"
 check "ACL: omp-mac в своём банке" 502 "$(https "$api" "/v1/default/banks/$bank/memories/recall" -X POST "${omp[@]}")"
 check "ACL: admin, список банков" 502 "$(https "$api" /v1/default/banks "${admin[@]}")"
+# Операции своего банка, которые затрагивают другой банк или всё сразу, — только admin.
+for op in "POST clone" "POST aliases" "GET aliases" "POST transfer/import" "POST transfer/export" \
+  "POST document-transfer" "POST import" "POST webhooks" "PATCH config" "DELETE config" \
+  "DELETE memories" "DELETE observations" "GET knowledge-base/tree" "POST pages" "POST background" \
+  "GET audit-logs"; do
+  check "ACL: ${op% *} /$bank/${op#* } только admin" 403 \
+    "$(https "$api" "/v1/default/banks/$bank/${op#* }" -X "${op% *}" "${good[@]}")"
+done
+check "ACL: admin, clone" 502 "$(https "$api" "/v1/default/banks/$bank/clone" -X POST "${admin[@]}")"
+check "ACL: MCP knowledge bank (403)" 403 "$(https "$api" "/mcp/kb/$bank/" -X POST "${good[@]}")"
+for op in "POST memories" "POST memories/recall" "POST reflect" "GET operations" "GET config" \
+  "GET llm-requests/stats" "PATCH mental-models/m1" "POST mental-models/m1/refresh" "DELETE documents/d1"; do
+  check "ACL: ${op% *} /$bank/${op#* }" 502 "$(https "$api" "/v1/default/banks/$bank/${op#* }" -X "${op% *}" "${good[@]}")"
+done
 check "UI без basic-auth" 401 "$(https "$ui" /)"
 check "UI /api/health без пароля → апстрим" 502 "$(https "$ui" /api/health)"
 check "чужой SNI → обрыв рукопожатия" 000 \

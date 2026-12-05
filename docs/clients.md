@@ -13,12 +13,30 @@
 - Неизвестный токен получает 401 без похода в API.
 - Права задаёт `client_acl` в `deploy/config.yaml`, проверяет их edge: у
   API своих прав нет (`ApiKeyTenantExtension` даёт общему ключу всё).
-  - Клиент без `admin` ходит только в свои банки: `/v1/default/banks/<банк>/…`
-    и MCP `/mcp/<банк>/…`, плюс `/health` и `/version`. Сам банк (путь без
-    подпути) — только GET, PUT и PATCH; удалить целиком можно лишь банки с
-    префиксом из `temp_prefixes` (у `agent` это `smoke-` и `bench-`).
-  - Остальное — 403: список банков, `/v1/default/chunks`, knowledge-banks, MCP
-    без банка, пути с %-кодами, `..`, `//` и `\`.
+  - Клиент без `admin` ходит только в свои банки и только в операции из
+    закрытого списка `BANK_OPS` в `deploy/render.py`: retain, recall,
+    reflect, ментальные модели, директивы, документы, операции, статистика,
+    чтение config и profile. Плюс MCP `/mcp/<банк>/…`, `/health` и `/version`.
+    Сам банк (путь без подпути) — только GET, PUT и PATCH; удалить целиком
+    можно лишь банки с префиксом из `temp_prefixes` (у `agent` это `smoke-` и
+    `bench-`).
+  - Остальное — 403. Сюда входят:
+    - операции, которые трогают другой банк или меняют, что стоит за именем
+      банка: `clone`, `transfer`, `document-transfer`, `import`, `aliases`;
+    - `webhooks`, правка и сброс `config` (в нём интервал refresh ментальных
+      моделей и параллельность LLM), массовые `DELETE memories` и
+      `DELETE observations`, knowledge-base, pages, audit-logs;
+    - список банков, `/v1/default/chunks`, knowledge-banks, MCP без банка и
+      `/mcp/kb/…`;
+    - пути с %-кодами, `..`, `//` и `\`. Документ или модель с id, которому
+      нужно %-кодирование, доступны только `admin` (у omp id вида
+      `omp-retain-<hex>`).
+  - Edge видит URL, но не вызов внутри MCP. Поэтому инструменты MCP режет
+    сам сервер: `mcp_enabled_tools` в `deploy/config.yaml`
+    (`HINDSIGHT_API_MCP_ENABLED_TOOLS`). Без `update_bank`, `delete_bank`,
+    `clear_memories` и pages; smoke (пункт 7) проверяет, что лишних нет.
+  - Алиас банка (`aliases`, только `admin`) с именем банка клиента или с его
+    `temp_prefixes` отдаёт клиенту банк, на который указывает.
   - `admin` (`curl`) ходит везде. Поэтому его токен в «Gistrec Cloud» с Touch
     ID: токены одного хранилища видны всем, кто его читает, и токен админа в
     «Agent Access» обошёл бы права агентов.

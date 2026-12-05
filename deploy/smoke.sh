@@ -198,6 +198,8 @@ call GET /version; check 2.4 "с токеном GET /version → 200" "$code" "$
 call GET /v1/default/banks; check 2.6 "ACL: список банков → 403" "$code" "$([[ $code == 403 ]] && echo 0 || echo 1)"
 call GET "/v1/default/banks/acl-probe-$$/memories/list"
 check 2.7 "ACL: чужой банк → 403" "$code" "$([[ $code == 403 ]] && echo 0 || echo 1)"
+call POST "/v1/default/banks/smoke-acl-$$/clone" '{"target_bank_id": "acl-probe"}'
+check 2.8 "ACL: clone своего банка → 403" "$code" "$([[ $code == 403 ]] && echo 0 || echo 1)"
 c="$(code_of "https://$ui_host/")"; check 2.5 "UI без basic-auth → 401" "$c" "$([[ $c == 401 ]] && echo 0 || echo 1)"
 
 # ── 3. закрытые пути ──
@@ -317,16 +319,22 @@ mcp '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"
 mcp_sid="$(awk 'tolower($1)=="mcp-session-id:" {gsub("\r",""); print $2}' "$work/mcph" 2>/dev/null || true)"
 mcp '{"jsonrpc":"2.0","method":"notifications/initialized"}'
 mcp '{"jsonrpc":"2.0","id":2,"method":"tools/list"}'
+# Сервер отдаёт только инструменты из mcp_enabled_tools (deploy/config.yaml).
 tools="$(python3 -c '
 import json, sys
 raw = open(sys.argv[1]).read()
+allowed = set(json.loads(sys.argv[2]))
 msgs = [l[5:].strip() for l in raw.splitlines() if l.startswith("data:")] or [raw]
 for m in msgs:
     try: d = json.loads(m)
     except ValueError: continue
-    if d.get("id") == 2: print(len(d.get("result", {}).get("tools", [])))
-' "$work/mcp" 2>/dev/null || true)"
-check 7 "MCP tools/list" "${tools:-0} tools" "$([[ ${tools:-0} -gt 0 ]] && echo 0 || echo 1)"
+    if d.get("id") == 2:
+        names = {t["name"] for t in d.get("result", {}).get("tools", [])}
+        print(len(names), " ".join(sorted(names - allowed)) or "-")
+' "$work/mcp" "$(conf mcp_enabled_tools)" 2>/dev/null || true)"
+tools="${tools:-0 ?}"
+check 7 "MCP tools/list" "${tools%% *} tools, лишние: ${tools#* }" \
+  "$([[ ${tools%% *} -gt 0 && ${tools#* } == - ]] && echo 0 || echo 1)"
 
 # ── 8. лимиты edge ──
 head -c $((40 * 1024 * 1024)) /dev/zero >"$work/big"

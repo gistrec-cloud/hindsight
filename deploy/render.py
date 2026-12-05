@@ -36,6 +36,42 @@ AGE = re.compile(r"^age1[02-9ac-hj-np-z]{58}$")
 EMAIL = re.compile(r"^[^@\s]+@[^@\s]+$")
 ENV_NAME = re.compile(r"^[A-Z_][A-Z0-9_]*$")
 BANK = re.compile(r"^[A-Za-z0-9_-]+$")
+TOOL = re.compile(r"^[a-z_]+$")
+
+# Операции клиента без admin в своём банке: (методы, подпуть-regex после
+# /v1/default/banks/<банк>). Список закрытый: остальное — только admin. Так за
+# 403 остаются операции с другим банком в теле или с побочным эффектом вне
+# банка (clone, transfer, document-transfer, import, aliases — алиас меняет,
+# какой банк стоит за именем), webhooks, PATCH/DELETE config (в нём
+# mental_model_min_refresh_interval и параллельность LLM), массовые DELETE,
+# knowledge-base, pages. Новую операцию для клиента добавляют сюда.
+_ID = "[^/?]+"
+BANK_OPS = (
+    ("GET|PUT|PATCH", ""),
+    ("POST", "/memories"),
+    ("GET", "/memories/list"),
+    ("POST", "/memories/recall"),
+    ("GET|PATCH", f"/memories/{_ID}"),
+    ("GET", f"/memories/{_ID}/history"),
+    ("POST", "/reflect"),
+    ("GET|POST", "/mental-models"),
+    ("GET|PATCH|DELETE", f"/mental-models/{_ID}"),
+    ("POST", f"/mental-models/{_ID}/(refresh|clear|dry-run-refresh)"),
+    ("GET", f"/mental-models/{_ID}/history"),
+    ("GET|POST", "/directives"),
+    ("GET|PATCH|DELETE", f"/directives/{_ID}"),
+    ("GET", "/documents"),
+    ("GET|PATCH|DELETE", f"/documents/{_ID}"),
+    ("GET", f"/documents/{_ID}/(chunks|history)"),
+    ("POST", f"/documents/{_ID}/reprocess"),
+    ("GET", "/operations"),
+    ("GET|DELETE", f"/operations/{_ID}"),
+    ("POST", f"/operations/{_ID}/retry"),
+    ("GET", "/(llm-requests|llm-requests/stats|stats|stats/summary|stats/memories-timeseries|tags"
+            "|entities|entities/graph|graph|observations/scopes|observations/tree|profile|config)"),
+    ("GET", f"/entities/{_ID}"),
+    ("PUT", "/profile"),
+)
 
 
 def load_config(config, local):
@@ -98,8 +134,12 @@ def validate(v):
         if not rule.get("admin") and not rule.get("banks") and not rule.get("temp_prefixes"):
             errors.append(f"client_acl.{name}: ни admin, ни банков")
         for bank in (rule.get("banks") or []) + (rule.get("temp_prefixes") or []):
-            if not BANK.match(str(bank)):
-                errors.append(f"client_acl.{name}: банк или префикс {bank!r} — только [A-Za-z0-9_-]")
+            if not BANK.match(str(bank)) or str(bank) == "kb":
+                errors.append(f"client_acl.{name}: банк или префикс {bank!r} — только [A-Za-z0-9_-], "
+                              "не kb (/mcp/kb/… закрыт: это knowledge bank)")
+    for tool in v.get("mcp_enabled_tools") or []:
+        if not TOOL.match(str(tool)):
+            errors.append(f"mcp_enabled_tools: имя инструмента {tool!r} — только [a-z_]")
     if not HTPASSWD.match(v.get("ui_htpasswd") or ""):
         errors.append("ui_htpasswd: одна bcrypt-строка `htpasswd -nB <user>`")
     for op, fields in (v.get("llm_ops") or {}).items():
@@ -133,18 +173,23 @@ def edge_acl(v):
     if admins:
         lines.append((f"^({'|'.join(admins)}) ", 1))
     # %-коды, .., // и \ в пути edge и API разбирают по-разному: не пускаем.
-    lines.append((r"^[^ ]+ [A-Z]+ [^?]*(%|\.\.|//|\x5c)", 0))
+    # /mcp/kb/<банк>/ — MCP knowledge bank любого банка; префикс «k» совпал бы с «kb».
+    lines += [(r"^[^ ]+ [A-Z]+ [^?]*(%|\.\.|//|\x5c)", 0), (r"^[^ ]+ [A-Z]+ /mcp/kb/", 0)]
     if scoped:
         lines.append((rf"^({'|'.join(scoped)}) GET /(health|version|v1/version)(\?|$)", 1))
+
+    def ops(bank, deletable):
+        alts = [f"({methods}) /v1/default/banks/{bank}{sub}" for methods, sub in BANK_OPS]
+        if deletable:
+            alts.append(f"DELETE /v1/default/banks/{bank}")
+        return "(" + "|".join(alts) + r")(\?|$)"
+
     for name in scoped:
         rule = acl[name]
-        for bank in rule.get("banks") or []:
-            lines += [(rf"^{name} [A-Z]+ /v1/default/banks/{bank}/", 1),
-                      (rf"^{name} (GET|PUT|PATCH) /v1/default/banks/{bank}(\?|$)", 1),
-                      (rf"^{name} [A-Z]+ /mcp/{bank}(/|\?|$)", 1)]
-        for prefix in rule.get("temp_prefixes") or []:
-            bank = prefix + "[A-Za-z0-9_-]+"
-            lines += [(rf"^{name} [A-Z]+ /v1/default/banks/{bank}(/|\?|$)", 1),
+        banks = [(b, False) for b in rule.get("banks") or []]
+        banks += [(p + "[A-Za-z0-9_-]+", True) for p in rule.get("temp_prefixes") or []]
+        for bank, deletable in banks:
+            lines += [(f"^{name} {ops(bank, deletable)}", 1),
                       (rf"^{name} [A-Z]+ /mcp/{bank}(/|\?|$)", 1)]
     return lines
 
@@ -196,6 +241,8 @@ def api_env(v):
         for field, value in (fields or {}).items():
             if str(value) != "":
                 env[f"HINDSIGHT_API_{op.upper()}_LLM_{field.upper()}"] = str(value)
+    if v.get("mcp_enabled_tools"):
+        env["HINDSIGHT_API_MCP_ENABLED_TOOLS"] = ",".join(v["mcp_enabled_tools"])
     env.update(v.get("api_extra_env") or {})
     return env
 
