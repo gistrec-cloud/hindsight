@@ -256,7 +256,6 @@ def render(args):
             write(out / "host" / name, host.get_template(name + ".j2").render(v), int(mode, 8))
             plan.append((kind, f"host/{name}", dest, mode))
     write(out / "plan.tsv", "".join("\t".join(p) + "\n" for p in plan), 0o600)
-    write(out / "checksums.tsv", "".join(f"{k}\t{c}\n" for k, c in v["secret_checksums"].items()), 0o600)
 
 
 def main():
