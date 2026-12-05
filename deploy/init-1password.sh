@@ -16,9 +16,10 @@
 # генерируется и хранится в поле ui_password записи hindsight, bcrypt-строку
 # делает `htpasswd -niB` с паролем на stdin; `--ask-ui-password` — ввести самому.
 # Остальные ключи генерирует `openssl rand -hex 32`.
-# Значения не печатаются и не попадают в аргументы команд: JSON записи собирается
-# из stdin и уходит в `op item create -` через pipe, identity age — через stdin
-# `op document create -`; временный файл identity — 0600 и удаляется по trap.
+# Значения не печатаются и не попадают в аргументы команд: JSON записи уходит в
+# `op item create` через pipe (stdin op принимает только как pipe, не редирект
+# из файла). Identity age — файлом: `op document create <путь>`, путь не секрет;
+# временный каталог 0700, файл 0600, удаляется по trap.
 set -euo pipefail
 
 # Хранилище документа с identity age (в secrets.tpl.json его нет).
@@ -28,7 +29,7 @@ here="$(cd "$(dirname "$0")" && pwd)"
 tpl="$here/secrets.tpl.json"
 
 usage() {
-  sed -n '2,21p' "$0" | sed 's/^# \{0,1\}//'
+  sed -n '2,22p' "$0" | sed 's/^# \{0,1\}//'
   cat <<'EOF'
 Флаги:
   --ui-user NAME        пользователь basic-auth UI (по умолчанию $USER)
@@ -109,9 +110,9 @@ print(json.dumps({"title": title, "category": "SECURE_NOTE", "fields": fields}))
 ' "$1"
 }
 
-# create TITLE VAULT JSON: JSON уходит в op через stdin.
+# create TITLE VAULT JSON: JSON уходит в op через pipe (проверено --dry-run, op 2.35).
 create() {
-  printf '%s\n' "$3" | op item create --vault "$2" - >/dev/null
+  printf '%s\n' "$3" | op item create --vault "$2" >/dev/null
   log "создана запись «${1}» в «${2}»"
 }
 
@@ -210,8 +211,8 @@ fi
 
 # ── Создание ──
 if ((age_new)); then
-  op document create - --title "$AGE_DOC" --file-name hindsight-backup.key \
-    --vault "$VAULT" <"$work/age.key" >/dev/null
+  op document create "$work/age.key" --title "$AGE_DOC" --file-name hindsight-backup.key \
+    --vault "$VAULT" >/dev/null
   log "создан документ «${AGE_DOC}» в «${VAULT}»"
 fi
 rm -f -- "$work/age.key"
