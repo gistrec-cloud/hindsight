@@ -59,7 +59,7 @@ omp_token() {
 
 cmd_token() {
   local t cur tmp
-  t="$(omp_token)"
+  t="$(omp_token)" || exit 1
   cur="$(env_token)"
   if [[ $cur == "$t" ]]; then
     echo "==> в $ENV_FILE уже токен omp-mac"
@@ -169,9 +169,13 @@ write_dir() {
 }
 
 cmd_enable() {
-  local kv dirs=()
+  local kv want have dirs=()
   (($#)) || die "нужен хотя бы один каталог: clients/omp.sh enable DIR…"
-  [[ $(env_token) == "$(omp_token)" ]] || die "в $ENV_FILE не токен omp-mac: сначала clients/omp.sh token"
+  # Отдельным присваиванием: отказ helper внутри $(…) иначе дал бы пустую строку,
+  # а пустая строка совпала бы с пустым .env.
+  want="$(omp_token)" || exit 1
+  have="$(env_token)"
+  [[ -n $have && $have == "$want" ]] || die "в $ENV_FILE не токен omp-mac: сначала clients/omp.sh token"
   python3 -c 'import yaml' 2>/dev/null || die "нужен python3 с PyYAML"
   # Сначала проверяются все каталоги: при отказе ничего не изменено.
   for kv; do dirs+=("$(check_dir "$kv")"); done
