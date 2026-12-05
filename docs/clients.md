@@ -95,15 +95,61 @@ account'ом без Touch ID. Это делают два скрипта поль
   `project-decisions-<repo>` на репозиторий. У них trigger
   `refresh_after_consolidation: true`, и это главный неочевидный источник
   расходов LLM.
-- На первом ходе делает recall, каждые `retainEveryNTurns` ходов — retain с
-  `async: true`. Если сервер недоступен, записи ложатся в outbox
-  `~/.omp/agent/hindsight-outbox/`, а `/memory enqueue` досылает их.
+- На первом ходе делает recall (на банке `gistrec` около 5,5 с), каждые
+  `retainEveryNTurns` ходов — retain с `async: true`. Если сервер недоступен,
+  записи ложатся в outbox `~/.omp/agent/hindsight-outbox/`, а `/memory enqueue`
+  досылает их.
+- На выходе из сессии делает retain оставшихся ходов, если есть хотя бы один
+  ход, независимо от `retainEveryNTurns`. Так в банк попадают и разовые
+  `omp -p`, и сессии, упавшие на ошибке модели. Subagent отдельно не
+  сохраняются. Скриптовые и тестовые запуски в репозитории с памятью делают с
+  `HINDSIGHT_AUTO_RETAIN=false` (это `hindsight.autoRetain`): recall
+  остаётся, retain нет.
 
-`~/.omp/agent/.env` (chmod 600):
+Настройку делает `clients/omp.sh`. Его запускает пользователь: агенту закрыты
+`~/.omp/agent/.env` и каталоги `.omp/`.
 
-```dotenv
-HINDSIGHT_API_TOKEN=<токен клиента omp-mac: agent-secret 'op://Agent Access/hindsight-clients/omp-mac'>
+```bash
+clients/omp.sh token                       # токен omp-mac в ~/.omp/agent/.env
+clients/omp.sh enable ~/Projects/infra …   # память в этих репозиториях → банк gistrec
+clients/omp.sh check ~/Projects/infra      # что omp видит в каталоге
 ```
+
+- **`token`** записывает в `~/.omp/agent/.env` (chmod 600)
+  `HINDSIGHT_API_TOKEN` — токен клиента `omp-mac` из «Agent Access». Прежнее
+  значение (ключ Cloud) остаётся как `HINDSIGHT_CLOUD_API_TOKEN`. Новый файл
+  подменяет старый, только если проверки прошли. Повторный запуск ничего не
+  меняет.
+- **`enable DIR…`** сначала проверяет все каталоги и отказывает, ничего не
+  меняя, если каталог лежит внутри недоверенной зоны (`UNTRUSTED`, bug-hunt)
+  или его `.omp/config.yml` нельзя безопасно поправить. Файл разбирается как
+  YAML (PyYAML):
+  - нет файла, пустой или только комментарии — блок `memory` дописывается;
+  - известный старый блок Cloud (`memory.backend`, `hindsight.apiUrl`/`bankId`/
+    `scoping`/`globalScope`) заменяется целиком, иначе его `hindsight.*`
+    перекрыли бы общие;
+  - словарь без `memory`/`hindsight` — блок дописывается к тексту, комментарии
+    и формат сохраняются;
+  - всё остальное — отказ: не YAML, несколько документов, не словарь,
+    `memory`/`hindsight` вместе с другими ключами. Результат правки
+    разбирается заново и сравнивается с ожидаемым, поэтому flow-стиль тоже
+    даёт отказ, а не порчу файла.
+
+  Потом пишет:
+  - в общий `~/.omp/agent/config.yml` через `omp config set` настройки
+    `hindsight.*` (банк `gistrec`, `scoping: global`, `mentalModelAutoSeed:
+    false`, таймауты под реранкер на CPU; список — `SETTINGS` в скрипте);
+  - в `DIR/.omp/config.yml` — `memory.backend: hindsight`, а `.omp/` в
+    `info/exclude` репозитория.
+
+Почему по репозиториям, а не общим `memory.backend: hindsight` с исключением
+для bug-hunt: omp читает проектный `.omp/config.yml` только из каталога запуска,
+не поднимаясь к корню. Исключение в `bug-hunt/.omp/` не действует ни в его
+подкаталогах, ни в склонированных туда чужих репозиториях, и сессия там писала
+бы в доверенный банк. Включение по репозиториям ошибается в безопасную сторону:
+каталог без своего `memory.backend` (подкаталог, worktree, незнакомый
+репозиторий) остаётся на общем бэкенде (mnemopi). Токен доверенного банка в
+`.env` от этого не изолирован (см. права в начале).
 
 Если omp подключает Hindsight как MCP-сервер, токен не нужно хранить в файле:
 значение заголовка задаётся командой
@@ -113,34 +159,6 @@ HINDSIGHT_API_TOKEN=<токен клиента omp-mac: agent-secret 'op://Agent
 В `.env` не должно быть `HINDSIGHT_API_URL`, `HINDSIGHT_BANK_ID` и
 `HINDSIGHT_SCOPING`. Переменная окружения перекрывает `config.yml`, и все
 репозитории разом уехали бы на один URL и банк.
-
-`~/.omp/agent/config.yml` — общие настройки всех репозиториев доверенной зоны:
-
-```yaml
-memory:
-  backend: hindsight
-hindsight:
-  apiUrl: https://hindsight.gistrec.cloud
-  bankId: gistrec
-  scoping: global            # без тегов каталога, см. ниже
-  retainMode: full-session
-  retainEveryNTurns: 3
-  recallBudget: mid
-  recallMaxTokens: 1024
-  recallTimeoutMs: 30000     # реранкер на CPU
-  reflectTimeoutMs: 120000
-  mentalModelsEnabled: true
-  mentalModelAutoSeed: false # модели создаются вручную, с cron-триггером (ниже)
-```
-
-Репозиторий другой зоны доверия (bug-hunt: агенты читают чужой код) переключает
-бэкенд обратно в своём `<repo>/.omp/config.yml`. Токена доверенного банка у
-такой зоны быть не должно (см. права в начале):
-
-```yaml
-memory:
-  backend: mnemopi
-```
 
 Почему `global`, а не `per-project-tagged`:
 
@@ -167,9 +185,18 @@ memory:
   ограничивает refresh одним разом в 6 часов на модель
   (`HINDSIGHT_API_MENTAL_MODEL_MIN_REFRESH_INTERVAL_SECONDS=21600` в
   `deploy/config.yaml`). Ещё дешевле создать модели самим с cron-триггером:
-  omp увидит их по `id` и не станет пересоздавать. При `scoping: global` omp
-  читает только `user-preferences`. Модели `project-conventions-<repo>` и
-  `project-decisions-<repo>` нужны только при `per-project-tagged`.
+  omp увидит их по `id` и не станет пересоздавать.
+- **Какие модели видит omp.** При `scoping: global` omp создаёт только
+  `user-preferences`, но в промпт каждой сессии кладёт все модели банка с
+  содержимым: теги в этом режиме не фильтруются. Блок отсортирован по имени,
+  у каждой модели заголовок — только её имя, а общий объём ограничен
+  `hindsight.mentalModelMaxRenderChars` (16 000 символов), сверх него модели
+  обрезаются. Поэтому в общем банке держат только модели, верные для всех
+  репозиториев. Модели `project-conventions-<repo>` и
+  `project-decisions-<repo>` уместны только при `per-project-tagged`. В
+  `global` они попали бы в сессии чужих проектов под заголовком «Project
+  Conventions» без имени проекта. Из `gistrec` их удалили 05.12, копия лежит
+  в архиве миграции.
 
 ```bash
 hs POST /v1/default/banks/gistrec/mental-models --json '{
@@ -205,14 +232,25 @@ printf '{"Authorization":"Bearer %s"}\n' "$token"
 
 Подключение — `--scope local` в каждом репозитории доверенной зоны.
 `--scope user` открыл бы банк во всех проектах, включая bug-hunt, где агенты
-читают чужой код:
+читают чужой код. Это делает `clients/claude-code.sh`:
 
 ```bash
-for d in ~/Projects/infra ~/Projects/edalle/edalle-foodops; do   # доверенные репозитории
-  (cd "$d" && claude mcp add-json --scope local hindsight-gistrec \
-    '{"type":"http","url":"https://hindsight.gistrec.cloud/mcp/gistrec/","headersHelper":"/Users/<user>/Projects/agent-guard/agent-access/hindsight-mcp-headers"}')
-done
+clients/claude-code.sh enable ~/Projects/infra ~/Projects/edalle/edalle-foodops
+clients/claude-code.sh check ~/Projects/infra   # same/other/absent и доверие
 ```
+
+`enable` сначала проверяет все каталоги (внутри `UNTRUSTED` — отказ) и что
+сервер принимает `initialize` с токеном из helper, потом в каждом каталоге
+делает `claude mcp add-json --scope local hindsight-gistrec` с
+`{"type":"http","url":"https://hindsight.gistrec.cloud/mcp/gistrec/","headersHelper":"…/hindsight-mcp-headers"}`.
+Совпадающая запись не трогается, запись с тем же именем и другим значением
+заменяется. Путь к helper меняет `HINDSIGHT_MCP_HEADERS`.
+
+`headersHelper` Claude Code запускает только в каталоге, где принят диалог
+доверия к рабочей области (`projects[DIR].hasTrustDialogAccepted` в
+`~/.claude.json`). Без него сервер в `claude mcp list` падает с 401 на
+Dynamic Client Registration. Доверие принимают сами при первом интерактивном
+запуске `claude` в каталоге; скрипт его не ставит и пишет, где оно не принято.
 
 - Нельзя писать `--header "Authorization: Bearer $TOKEN"`: токен окажется в
   `ps`, в истории и открытым текстом в `~/.claude.json`.
