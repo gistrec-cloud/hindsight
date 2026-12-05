@@ -35,6 +35,49 @@ HTPASSWD = re.compile(r"^[A-Za-z0-9._-]+:\$2[aby]\$\d\d\$[./A-Za-z0-9]{53}$")
 AGE = re.compile(r"^age1[02-9ac-hj-np-z]{58}$")
 EMAIL = re.compile(r"^[^@\s]+@[^@\s]+$")
 ENV_NAME = re.compile(r"^[A-Z_][A-Z0-9_]*$")
+BANK = re.compile(r"^[A-Za-z0-9_-]+$")
+TOOL = re.compile(r"^[a-z_]+$")
+# Набор инструментов MCP задаёт только mcp_enabled_tools: без переменной API
+# 1.3.1 регистрирует все инструменты, а инструменты расширения её не проходят.
+MCP_TOOLS_ENV = {
+    "HINDSIGHT_API_MCP_ENABLED_TOOLS": "задаётся только через mcp_enabled_tools",
+    "HINDSIGHT_API_MCP_EXTENSION": "инструменты расширения не проходят mcp_enabled_tools",
+}
+
+# Операции клиента без admin в своём банке: (методы, подпуть-regex после
+# /v1/default/banks/<банк>). Список закрытый: остальное — только admin. Так за
+# 403 остаются операции с другим банком в теле или с побочным эффектом вне
+# банка (clone, transfer, document-transfer, import, aliases — алиас меняет,
+# какой банк стоит за именем), webhooks, PATCH/DELETE config (в нём
+# mental_model_min_refresh_interval и параллельность LLM), массовые DELETE,
+# knowledge-base, pages. Новую операцию для клиента добавляют сюда.
+_ID = "[^/?]+"
+BANK_OPS = (
+    ("GET|PUT|PATCH", ""),
+    ("POST", "/memories"),
+    ("GET", "/memories/list"),
+    ("POST", "/memories/recall"),
+    ("GET|PATCH", f"/memories/{_ID}"),
+    ("GET", f"/memories/{_ID}/history"),
+    ("POST", "/reflect"),
+    ("GET|POST", "/mental-models"),
+    ("GET|PATCH|DELETE", f"/mental-models/{_ID}"),
+    ("POST", f"/mental-models/{_ID}/(refresh|clear|dry-run-refresh)"),
+    ("GET", f"/mental-models/{_ID}/history"),
+    ("GET|POST", "/directives"),
+    ("GET|PATCH|DELETE", f"/directives/{_ID}"),
+    ("GET", "/documents"),
+    ("GET|PATCH|DELETE", f"/documents/{_ID}"),
+    ("GET", f"/documents/{_ID}/(chunks|history)"),
+    ("POST", f"/documents/{_ID}/reprocess"),
+    ("GET", "/operations"),
+    ("GET|DELETE", f"/operations/{_ID}"),
+    ("POST", f"/operations/{_ID}/retry"),
+    ("GET", "/(llm-requests|llm-requests/stats|stats|stats/summary|stats/memories-timeseries|tags"
+            "|entities|entities/graph|graph|observations/scopes|observations/tree|profile|config)"),
+    ("GET", f"/entities/{_ID}"),
+    ("PUT", "/profile"),
+)
 
 
 def load_config(config, local):
@@ -87,6 +130,31 @@ def validate(v):
             errors.append(f"client_tokens.{name}: [A-Za-z0-9_-], не короче 32")
     if len(set(tokens.values())) != len(tokens):
         errors.append("client_tokens: токены клиентов должны различаться")
+    acl = v.get("client_acl") or {}
+    for name in sorted(set(tokens) ^ set(acl)):
+        errors.append(f"client_acl / client_tokens: клиент {name!r} есть только в одном из них")
+    for name, rule in acl.items():
+        rule = rule or {}
+        if set(rule) - {"admin", "banks", "temp_prefixes"}:
+            errors.append(f"client_acl.{name}: ключи — admin, banks, temp_prefixes")
+        if not rule.get("admin") and not rule.get("banks") and not rule.get("temp_prefixes"):
+            errors.append(f"client_acl.{name}: ни admin, ни банков")
+        for bank in (rule.get("banks") or []) + (rule.get("temp_prefixes") or []):
+            if not BANK.match(str(bank)) or str(bank) == "kb":
+                errors.append(f"client_acl.{name}: банк или префикс {bank!r} — только [A-Za-z0-9_-], "
+                              "не kb (/mcp/kb/… закрыт: это knowledge bank)")
+    scoped = sorted(n for n, r in acl.items() if not (r or {}).get("admin"))
+    tools = v.get("mcp_enabled_tools")
+    if tools is not None and not isinstance(tools, list):
+        errors.append("mcp_enabled_tools: нужен список имён инструментов")
+    elif scoped and not tools:
+        errors.append(f"mcp_enabled_tools: пусто при клиентах без admin ({', '.join(scoped)}); "
+                      "без списка API открывает все инструменты MCP, включая delete_bank")
+    for tool in tools if isinstance(tools, list) else []:
+        if not TOOL.match(str(tool)):
+            errors.append(f"mcp_enabled_tools: имя инструмента {tool!r} — только [a-z_]")
+    for name in sorted(set(v.get("api_extra_env") or {}) & set(MCP_TOOLS_ENV)):
+        errors.append(f"api_extra_env.{name}: нельзя, {MCP_TOOLS_ENV[name]}")
     if not HTPASSWD.match(v.get("ui_htpasswd") or ""):
         errors.append("ui_htpasswd: одна bcrypt-строка `htpasswd -nB <user>`")
     for op, fields in (v.get("llm_ops") or {}).items():
@@ -105,6 +173,40 @@ def validate(v):
             errors.append("backup_s3_key_id / backup_s3_secret: пусто")
     if errors:
         fail(errors)
+
+
+def edge_acl(v):
+    """Строки map nginx edge: regex по "<клиент> <метод> <путь запроса>" → 1 (пустить)
+    или 0. nginx берёт первое совпавшее regex, поэтому порядок — admin, отказ на
+    неоднозначные пути, затем разрешения. Путь — $request_uri: в API уходит он,
+    а не нормализованный $uri. Обратная косая — \\x5c: nginx в кавычках
+    превращает \\\\ в одну косую."""
+    acl = v["client_acl"]
+    admins = sorted(n for n, r in acl.items() if r.get("admin"))
+    scoped = sorted(n for n, r in acl.items() if not r.get("admin"))
+    lines = []
+    if admins:
+        lines.append((f"^({'|'.join(admins)}) ", 1))
+    # %-коды, .., // и \ в пути edge и API разбирают по-разному: не пускаем.
+    # /mcp/kb/<банк>/ — MCP knowledge bank любого банка; префикс «k» совпал бы с «kb».
+    lines += [(r"^[^ ]+ [A-Z]+ [^?]*(%|\.\.|//|\x5c)", 0), (r"^[^ ]+ [A-Z]+ /mcp/kb/", 0)]
+    if scoped:
+        lines.append((rf"^({'|'.join(scoped)}) GET /(health|version|v1/version)(\?|$)", 1))
+
+    def ops(bank, deletable):
+        alts = [f"({methods}) /v1/default/banks/{bank}{sub}" for methods, sub in BANK_OPS]
+        if deletable:
+            alts.append(f"DELETE /v1/default/banks/{bank}")
+        return "(" + "|".join(alts) + r")(\?|$)"
+
+    for name in scoped:
+        rule = acl[name]
+        banks = [(b, False) for b in rule.get("banks") or []]
+        banks += [(p + "[A-Za-z0-9_-]+", True) for p in rule.get("temp_prefixes") or []]
+        for bank, deletable in banks:
+            lines += [(f"^{name} {ops(bank, deletable)}", 1),
+                      (rf"^{name} [A-Z]+ /mcp/{bank}(/|\?|$)", 1)]
+    return lines
 
 
 def api_env(v):
@@ -154,6 +256,8 @@ def api_env(v):
         for field, value in (fields or {}).items():
             if str(value) != "":
                 env[f"HINDSIGHT_API_{op.upper()}_LLM_{field.upper()}"] = str(value)
+    if v.get("mcp_enabled_tools"):
+        env["HINDSIGHT_API_MCP_ENABLED_TOOLS"] = ",".join(v["mcp_enabled_tools"])
     env.update(v.get("api_extra_env") or {})
     return env
 
@@ -230,6 +334,7 @@ def render(args):
     v["generated_by"] = GENERATED_BY
     v["api_env"] = api_env(v)
     v["secret_sets"] = secret_sets(v)
+    v["edge_acl"] = edge_acl(v)
     v["secret_checksums"] = {name: hashlib.sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()
                              for name, data in v["secret_sets"].items()}
     v["backup_s3_prefix"] = f'{v["host"]}/'

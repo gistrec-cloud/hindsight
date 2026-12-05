@@ -1,13 +1,14 @@
 #!/usr/bin/env bash
 # Заводит в 1Password записи, которые читает deploy/deploy.sh (ссылки — в
 # deploy/secrets.tpl.json; хранилище каждой записи берётся оттуда же: серверные
-# секреты — «Gistrec Cloud», токены клиентов hindsight-clients — «Agent Access»,
-# чтобы агенты читали их read-only service account'ом без Touch ID).
+# секреты и админский токен hindsight-admin — «Gistrec Cloud» (Touch ID), токены
+# клиентов-агентов hindsight-clients — «Agent Access», чтобы агенты читали их
+# read-only service account'ом без Touch ID).
 # Существующие записи не трогает: сообщает «уже есть». Сначала собирает и
 # проверяет все входные данные, только потом создаёт записи.
 #
 #   deploy/init-1password.sh --ui-user gistrec --acme-email EMAIL --llm-key-ref op://…
-#                                            hindsight, hindsight-clients и age-ключ бэкапа
+#                                            hindsight, hindsight-clients, hindsight-admin и age-ключ бэкапа
 #   deploy/init-1password.sh --s3 ~/Projects/infra
 #                                            hindsight-backup-s3 из terraform output infra
 #
@@ -139,16 +140,22 @@ fi
 
 # ── Сначала всё собрать и проверить, потом создавать: неверная ссылка или
 # пустой ключ не должны оставить ни одной созданной записи. ──
-clients_vault="$(vault_of hindsight-clients)"
 main_vault="$(vault_of hindsight)"
-clients_json="" main_json="" age_new=0
+main_json="" age_new=0
 
-if exists hindsight-clients "$clients_vault"; then
-  log "«hindsight-clients» уже есть"
-else
-  clients_json="$(while read -r name; do printf '%s\t%s\n' "$name" "$(rand)"; done < <(fields_of hindsight-clients) |
-    to_json hindsight-clients)"
-fi
+# Записи только из случайных токенов: клиенты-агенты и админ. Тройки
+# «запись, хранилище, JSON» — массив, а не ассоциативный: macOS bash 3.2.
+token_items=()
+for title in hindsight-clients hindsight-admin; do
+  vault="$(vault_of "$title")"
+  if exists "$title" "$vault"; then
+    log "«${title}» уже есть"
+  else
+    json="$(while read -r name; do printf '%s\t%s\n' "$name" "$(rand)"; done < <(fields_of "$title") |
+      to_json "$title")"
+    token_items+=("$title" "$vault" "$json")
+  fi
+done
 
 if exists hindsight "$main_vault"; then
   log "«hindsight» уже есть"
@@ -217,6 +224,10 @@ if ((age_new)); then
 fi
 rm -f -- "$work/age.key"
 [[ -z "$main_json" ]] || create hindsight "$main_vault" "$main_json"
-[[ -z "$clients_json" ]] || create hindsight-clients "$clients_vault" "$clients_json"
+i=0
+while ((i < ${#token_items[@]})); do
+  create "${token_items[i]}" "${token_items[i + 1]}" "${token_items[i + 2]}"
+  i=$((i + 3))
+done
 
 log "дальше: deploy/init-1password.sh --s3 <путь к infra> (после terraform apply storage)"

@@ -36,15 +36,17 @@ ssh germany-02 sudo k3s kubectl -n hindsight …
 - в аргументы команд и в вывод значения не попадают;
 - на хост они уходят через stdin ssh.
 
-Серверные секреты лежат в хранилище **Gistrec Cloud**. Токены клиентов
-(`hindsight-clients`) лежат в **Agent Access**: агенты (smoke-тесты, бенчмарки,
-MCP-конфиги) читают их read-only service account'ом без Touch ID. Заводит все
+Серверные секреты и админский токен (`hindsight-admin`) лежат в хранилище
+**Gistrec Cloud**. Токены агентов (`hindsight-clients`) лежат в **Agent Access**:
+агенты (smoke-тесты, бенчмарки, MCP-конфиги) читают их read-only service
+account'ом без Touch ID. Права токенов — `client_acl` в `deploy/config.yaml`
+([clients.md](clients.md)). Заводит все
 записи `deploy/init-1password.sh`, ключ LLM он спрашивает со скрытым вводом
 (или берёт по `--llm-key-ref`). Записи создаются только после того, как
 собраны и проверены все входные данные:
 
 ```bash
-# hindsight, hindsight-clients, документ с identity age
+# hindsight, hindsight-clients, hindsight-admin, документ с identity age
 deploy/init-1password.sh --ui-user <user> --acme-email <email> --llm-key-ref 'op://<vault>/<запись>/<поле>'
 # hindsight-backup-s3 (после terraform apply storage)
 deploy/init-1password.sh --s3 <путь к infra>
@@ -82,7 +84,8 @@ deploy/init-1password.sh --s3 <путь к infra>
 | | `acme_email` | email аккаунта Let's Encrypt | |
 | | `backup_age_recipient` | публичный ключ age `age1…` | `age-keygen`, см. ниже |
 | `hindsight-backup-s3` | `access_key_id`, `secret_access_key` | ключ storage бэкапа | output terraform в infra: `s3_hindsight_backups_access_key` / `_secret_key` |
-| `hindsight-clients` (хранилище **Agent Access**) | `omp-mac`, `claude-code`, `curl`, `agent` | токены клиентов, имя поля = имя клиента; агенты читают их read-only service account'ом (`agent-secret`, [clients.md](clients.md#токены)) | `openssl rand -hex 32` на каждого |
+| `hindsight-clients` (хранилище **Agent Access**) | `omp-mac`, `claude-code`, `agent` | токены агентов, имя поля = имя клиента; агенты читают их read-only service account'ом (`agent-secret`, [clients.md](clients.md#токены)) | `openssl rand -hex 32` на каждого |
+| `hindsight-admin` | `curl` | админский токен, все банки; человек читает его `op read` с Touch ID | `openssl rand -hex 32` |
 | `hindsight-backup age identity` (Document) | | приватный ключ age; `deploy.sh` его не читает | файл `age-keygen` целиком |
 
 Правила для ручной правки:
@@ -90,8 +93,9 @@ deploy/init-1password.sh --s3 <путь к infra>
 - Значения вставляют в приложении 1Password, а не через `op item create` с
   аргументами (аргументы видны в `ps` и истории шелла).
 - Для генерации: `openssl rand -hex 32 | pbcopy`, затем вставить в поле.
-- Новый клиент добавляется двумя шагами: поле в `hindsight-clients` и строка в
-  `client_tokens` в `deploy/secrets.tpl.json`.
+- Новый клиент добавляется тремя шагами: поле в `hindsight-clients` (агент) или
+  `hindsight-admin` (админ), строка в `client_tokens` в `deploy/secrets.tpl.json`
+  и права в `client_acl` в `deploy/config.yaml` (без них `render.py` откажет).
 - Секретное окружение API сверх перечисленного (ключ другого провайдера для
   операции, `CLAUDE_CODE_OAUTH_TOKEN`) задаётся ключом `llm_secret_env` в
   `secrets.tpl.json` и попадает в Secret `hindsight-api`.
@@ -141,7 +145,7 @@ lego проверяет HTTP-01 по публичному имени. Без з�
 
 ```bash
 curl -s -o /dev/null -w '%{http_code}\n' https://hindsight.gistrec.cloud/health   # 401: токена нет
-printf 'header = "Authorization: Bearer %s"\n' "$(~/Projects/agent-guard/agent-access/agent-secret 'op://Agent Access/hindsight-clients/curl')" |
+printf 'header = "Authorization: Bearer %s"\n' "$(op read 'op://Gistrec Cloud/hindsight-admin/curl')" |
   curl -s -o /dev/null -w '%{http_code}\n' --config - https://hindsight.gistrec.cloud/health   # 200 (503: Postgres недоступен)
 curl -s -o /dev/null -w '%{http_code}\n' https://hindsight.gistrec.cloud/metrics  # 404
 curl -s -o /dev/null -w '%{http_code}\n' https://hindsight-ui.gistrec.cloud/      # 401: basic-auth
@@ -218,7 +222,7 @@ Downgrade схемы не документирован, поэтому отка�
 
 | Что | Шаги | Что перезапускается |
 |---|---|---|
-| Токен клиента (или отзыв) | поле в `hindsight-clients` (отзыв: убрать поле и строку из `secrets.tpl.json`), новый токен клиенту | только edge (секунды) |
+| Токен клиента (или отзыв) | поле в `hindsight-clients` или `hindsight-admin` (отзыв: убрать поле, строку из `secrets.tpl.json` и из `client_acl`), новый токен клиенту | только edge (секунды) |
 | `tenant_api_key` | новое значение в 1P | API, CP и edge, клиенты не меняются |
 | `cp_access_key` | новое значение в 1P | CP, сессии UI сбрасываются |
 | `ui_htpasswd` | `htpasswd -nB <user>`, строку в 1P | только edge |

@@ -37,6 +37,14 @@ http {
         include /etc/nginx/secret/clients.map;
     }
 
+    # Права клиента (deploy/config.yaml client_acl): 1 — пустить, иначе 403.
+    map "$hindsight_client $request_method $request_uri" $hindsight_acl {
+        default 0;
+{% for regex, allow in edge_acl %}
+        "~{{ regex }}" {{ allow }};
+{% endfor %}
+    }
+
     # Имя клиента (или пользователь basic-auth UI) вместо токена: токен в лог не пишется.
     log_format hindsight '$remote_addr $hindsight_client$remote_user [$time_local] "$request" '
                          '$status $body_bytes_sent $request_time $upstream_response_time';
@@ -119,6 +127,9 @@ http {
             if ($hindsight_client = "") {
                 return 401;
             }
+            if ($hindsight_acl = 0) {
+                return 403;
+            }
             proxy_pass http://hindsight_api;
             include /etc/edge/proxy.conf;
             include /etc/nginx/secret/upstream-auth.conf;
@@ -130,6 +141,9 @@ http {
         location / {
             if ($hindsight_client = "") {
                 return 401;
+            }
+            if ($hindsight_acl = 0) {
+                return 403;
             }
             proxy_pass http://hindsight_api;
             include /etc/edge/proxy.conf;
