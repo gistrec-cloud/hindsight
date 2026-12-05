@@ -37,6 +37,12 @@ EMAIL = re.compile(r"^[^@\s]+@[^@\s]+$")
 ENV_NAME = re.compile(r"^[A-Z_][A-Z0-9_]*$")
 BANK = re.compile(r"^[A-Za-z0-9_-]+$")
 TOOL = re.compile(r"^[a-z_]+$")
+# Набор инструментов MCP задаёт только mcp_enabled_tools: без переменной API
+# 1.3.1 регистрирует все инструменты, а инструменты расширения её не проходят.
+MCP_TOOLS_ENV = {
+    "HINDSIGHT_API_MCP_ENABLED_TOOLS": "задаётся только через mcp_enabled_tools",
+    "HINDSIGHT_API_MCP_EXTENSION": "инструменты расширения не проходят mcp_enabled_tools",
+}
 
 # Операции клиента без admin в своём банке: (методы, подпуть-regex после
 # /v1/default/banks/<банк>). Список закрытый: остальное — только admin. Так за
@@ -137,9 +143,18 @@ def validate(v):
             if not BANK.match(str(bank)) or str(bank) == "kb":
                 errors.append(f"client_acl.{name}: банк или префикс {bank!r} — только [A-Za-z0-9_-], "
                               "не kb (/mcp/kb/… закрыт: это knowledge bank)")
-    for tool in v.get("mcp_enabled_tools") or []:
+    scoped = sorted(n for n, r in acl.items() if not (r or {}).get("admin"))
+    tools = v.get("mcp_enabled_tools")
+    if tools is not None and not isinstance(tools, list):
+        errors.append("mcp_enabled_tools: нужен список имён инструментов")
+    elif scoped and not tools:
+        errors.append(f"mcp_enabled_tools: пусто при клиентах без admin ({', '.join(scoped)}); "
+                      "без списка API открывает все инструменты MCP, включая delete_bank")
+    for tool in tools if isinstance(tools, list) else []:
         if not TOOL.match(str(tool)):
             errors.append(f"mcp_enabled_tools: имя инструмента {tool!r} — только [a-z_]")
+    for name in sorted(set(v.get("api_extra_env") or {}) & set(MCP_TOOLS_ENV)):
+        errors.append(f"api_extra_env.{name}: нельзя, {MCP_TOOLS_ENV[name]}")
     if not HTPASSWD.match(v.get("ui_htpasswd") or ""):
         errors.append("ui_htpasswd: одна bcrypt-строка `htpasswd -nB <user>`")
     for op, fields in (v.get("llm_ops") or {}).items():

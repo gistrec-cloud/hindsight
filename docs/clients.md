@@ -35,6 +35,9 @@
     сам сервер: `mcp_enabled_tools` в `deploy/config.yaml`
     (`HINDSIGHT_API_MCP_ENABLED_TOOLS`). Без `update_bank`, `delete_bank`,
     `clear_memories` и pages; smoke (пункт 7) проверяет, что лишних нет.
+    Без списка API открывает все инструменты, поэтому рендер падает на пустом
+    списке при клиентах без `admin` и на этой переменной или
+    `HINDSIGHT_API_MCP_EXTENSION` в `api_extra_env`.
   - Алиас банка (`aliases`, только `admin`) с именем банка клиента или с его
     `temp_prefixes` отдаёт клиенту банк, на который указывает.
   - `admin` (`curl`) ходит везде. Поэтому его токен в «Gistrec Cloud» с Touch

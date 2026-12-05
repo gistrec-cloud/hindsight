@@ -170,6 +170,9 @@ mm_min_refresh_interval: 21600
 # только URL, а инструмент — внутри JSON-RPC. Убраны list_banks и create_bank
 # (MCP без банка и так 403), update_bank (правит config банка, в том числе
 # интервал refresh ментальных моделей), delete_bank, clear_memories, pages.
+# Пустой список при клиентах без admin — ошибка рендера: без переменной API
+# открывает все инструменты. В api_extra_env ни её, ни
+# HINDSIGHT_API_MCP_EXTENSION задать нельзя.
 mcp_enabled_tools:
   - retain
   - sync_retain
