@@ -47,7 +47,7 @@ while (($#)); do
   shift
 done
 [[ $from =~ ^[A-Za-z0-9_-]+$ && $to =~ ^[A-Za-z0-9_-]+$ ]] || { usage >&2; exit 2; }
-for c in curl jq op unzip python3; do command -v "$c" >/dev/null || die "нет $c"; done
+for c in curl jq op unzip uuidgen python3; do command -v "$c" >/dev/null || die "нет $c"; done
 api="${api:-https://$(python3 "$here/render.py" get api_hostname)}"
 max_body="$(python3 "$here/render.py" get edge_max_body)"
 out="${out:-$HOME/hindsight-migration-$from-$(date +%Y%m%d-%H%M%S)}"
@@ -138,8 +138,9 @@ echo "    $zip: $size байт, банк в архиве $(jq -r .source_bank_id
 echo "==> импорт в $to (restore)"
 target_absent || die "банк $to появился, пока шёл экспорт"
 # Операция импорта записывается на банк из пути, и он должен существовать, а
-# банка $to ещё нет: путь — временный пустой банк.
-via="migrate-$to-$(date +%s)"
+# банка $to ещё нет: путь — временный пустой банк. PUT — create-or-update,
+# поэтому имя с UUID: параллельный прогон не возьмёт и не удалит тот же банк.
+via="migrate-$to-$(uuidgen | tr '[:upper:]' '[:lower:]')"
 srv PUT "/v1/default/banks/$via" -H 'Content-Type: application/json' --data-binary '{}' >/dev/null
 trap 'echo "migrate: остался временный банк $via (DELETE /v1/default/banks/$via)" >&2' EXIT
 echo "    операция записывается на временный банк $via"

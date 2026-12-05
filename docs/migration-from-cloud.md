@@ -79,15 +79,17 @@ unzip -p <bank>-cloud-*.zip manifest.json | jq '{schema_version, bank_id}'   # s
 
 Операция импорта записывается на банк из пути запроса, и он должен
 существовать, иначе 404 `Bank '<bank>' not found`. Целевого банка ещё нет,
-поэтому в путь ставится временный пустой банк, который после импорта удаляют:
+поэтому в путь ставится временный пустой банк, который после импорта удаляют.
+`PUT` банка — create-or-update, поэтому имя уникальное:
 
 ```bash
-hs PUT /v1/default/banks/migrate-tmp --json '{}'
+tmp="migrate-$(uuidgen | tr '[:upper:]' '[:lower:]')"
+hs PUT "/v1/default/banks/$tmp" --json '{}'
 printf 'header = "Authorization: Bearer %s"\n' "$HS_TOKEN" |
   curl -sS --fail-with-body --config - -F "file=@<bank>-cloud-<date>.zip" \
-    "$HS/v1/default/banks/migrate-tmp/transfer/import?mode=restore&target_bank_id=<bank>"
-hs GET /v1/default/banks/migrate-tmp/operations/<operation_id>   # до completed
-hs DELETE /v1/default/banks/migrate-tmp
+    "$HS/v1/default/banks/$tmp/transfer/import?mode=restore&target_bank_id=<bank>"
+hs GET "/v1/default/banks/$tmp/operations/<operation_id>"   # до completed
+hs DELETE "/v1/default/banks/$tmp"
 ```
 
 Что восстанавливается:
