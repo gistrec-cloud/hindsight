@@ -8,7 +8,9 @@
 #   deploy/smoke.sh --compare FILE --allow-restarts
 #                                        то же после перезагрузки хоста: UID те же,
 #                                        restartCount может вырасти
-#   deploy/smoke.sh --expect-prod        staging-сертификат — FAIL
+#   deploy/smoke.sh --staging            сервер на сертификатах LE staging: доверять
+#                                        только корням staging (закреплены sha256)
+#   deploy/smoke.sh --expect-prod        staging-сертификат — FAIL (не с --staging)
 #   deploy/smoke.sh --skip-backup        без проверки 9 (она запускает бэкап)
 #
 # Токен клиента `agent` читает agent-secret из «Agent Access» (read-only service
@@ -16,27 +18,35 @@
 # во временном каталоге 0700 и передаётся через --config. Значения не печатаются.
 # Каждая проверка — строка «PASS|FAIL|WARN <№> <описание> <факт>»; код выхода —
 # число FAIL. Хост, имена и namespace — из deploy/config.yaml.
+# TLS всегда проверяется: без --staging — системное доверие, с --staging —
+# только корни LE staging (--cacert). Проверку не отключает ничто.
 set -euo pipefail
 
 here="$(cd "$(dirname "$0")" && pwd)"
 AGENT_SECRET="${AGENT_SECRET:-$HOME/Projects/agent-guard/agent-access/agent-secret}"
 token_ref='op://Agent Access/hindsight-clients/agent'
 
-usage() { sed -n '2,19p' "$0" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,22p' "$0" | sed 's/^# \{0,1\}//'; }
 
-snapshot="" compare="" allow_restarts=0 expect_prod=0 skip_backup=0
+snapshot="" compare="" allow_restarts=0 expect_prod=0 skip_backup=0 staging=0
 while (($#)); do
   case "$1" in
     --snapshot) snapshot="${2:?--snapshot FILE}"; shift ;;
     --compare) compare="${2:?--compare FILE}"; shift ;;
     --allow-restarts) allow_restarts=1 ;;
     --expect-prod) expect_prod=1 ;;
+    --staging) staging=1 ;;
     --skip-backup) skip_backup=1 ;;
     -h | --help) usage; exit 0 ;;
     *) echo "неизвестный аргумент: $1" >&2; usage >&2; exit 2 ;;
   esac
   shift
 done
+if ((staging && expect_prod)); then
+  echo "--staging и --expect-prod исключают друг друга" >&2
+  usage >&2
+  exit 2
+fi
 
 conf() { python3 "$here/render.py" get "$1"; }
 host="$(conf host)"
@@ -116,8 +126,35 @@ printf 'header = "Authorization: Bearer %s"\n' "$token" >"$work/auth"
 unset token
 printf 'header = "Authorization: Bearer %s"\n' "$(openssl rand -hex 32)" >"$work/badauth"
 
-# Сертификат смотрим первым: staging LE не проходит проверку цепочки, и тогда
-# остальные HTTPS-проверки идут с -k (печатается в проверке 10).
+# Apple LibreSSL (curl, python на macOS) при неудачной проверке цепочки по
+# --cacert откатывается на keychain (Trust Evaluation Agent) — тогда --cacert
+# доверие не ограничивает. Переменная отключает откат; системное доверие без
+# --cacert работает как прежде, на Linux она ни на что не влияет.
+export OPENSSL_X509_TEA_DISABLE=1
+
+if ((staging)); then
+  # Корни LE staging (https://letsencrypt.org/docs/staging-environment/),
+  # скачиваются проверенным curl и сверяются с закреплёнными sha256.
+  base=https://letsencrypt.org/certs/staging
+  for f in letsencrypt-stg-root-x1.pem:3a5e1171e5f5c2d41522d438f225602e4236a68fb29c32399a95921a4ae80e73 \
+    letsencrypt-stg-root-x2.pem:497c36c1b50c0daff30870d5908c9b97af29223d5510c5e6c24957d0cc502fb8; do
+    name="${f%%:*}" want="${f#*:}"
+    curl -fsS --max-time 20 -o "$work/$name" "$base/$name" || { echo "smoke: не скачать $base/$name" >&2; exit 255; }
+    [[ "$(shasum -a 256 "$work/$name" | cut -d' ' -f1)" == "$want" ]] ||
+      { echo "smoke: sha256 $name не совпал с закреплённым" >&2; exit 255; }
+    cat "$work/$name" >>"$work/staging-roots.pem"
+  done
+  # Боевой сертификат с корнями staging обязан не пройти, иначе --cacert не
+  # ограничивает доверие (откат на системное хранилище) и проверка бессмысленна.
+  if curl -sS -o /dev/null --max-time 20 --cacert "$work/staging-roots.pem" https://letsencrypt.org/ 2>/dev/null; then
+    echo "smoke: curl принял боевой сертификат при корнях staging — --cacert не ограничивает доверие" >&2
+    exit 255
+  fi
+  tls=(--cacert "$work/staging-roots.pem")
+fi
+
+# Только для отчёта в проверке 10: issuer, SAN, срок. На доверие не влияет —
+# все запросы ниже проверяют цепочку сами.
 cert_info() { # имя → issuer|days|SAN
   openssl s_client -connect "$1:443" -servername "$1" </dev/null 2>/dev/null |
     openssl x509 -noout -issuer -enddate -text 2>/dev/null | python3 -c '
@@ -135,8 +172,6 @@ print("|".join([issuer.group(1) if issuer else "", str(days), ",".join(san)]))
 }
 api_cert="$(cert_info "$api_host")"
 ui_cert="$(cert_info "$ui_host")"
-tls=()
-if [[ "$api_cert$ui_cert" == *STAGING* || "$api_cert$ui_cert" == *Fake* ]]; then tls=(-k); fi
 
 # call METHOD PATH [JSON]: тело ответа в $work/body, код в $code.
 call() {
@@ -292,7 +327,10 @@ for pair in "$api_host|$api_cert" "$ui_host|$ui_cert"; do
   elif [[ ",$san," != *",$name,"* ]]; then fail 10 "сертификат $name" "$fact"
   elif [[ ${days:-0} -lt 7 ]]; then fail 10 "сертификат $name" "$fact"
   elif [[ $kind == staging ]] && ((expect_prod)); then fail 10 "сертификат $name (--expect-prod)" "$fact"
-  elif [[ $kind == staging ]]; then warn 10 "сертификат $name (проверки HTTPS шли с -k)" "$fact"
+  elif [[ $kind == staging ]] && ((!staging)); then
+    fail 10 "сертификат $name" "$fact; сертификат staging? запусти с --staging (проверки HTTPS выше падали на TLS)"
+  elif [[ $kind == prod ]] && ((staging)); then
+    fail 10 "сертификат $name (--staging)" "$fact; ожидался staging"
   else pass 10 "сертификат $name" "$fact"; fi
 done
 
