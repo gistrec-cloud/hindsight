@@ -277,21 +277,63 @@ rm -f restore.age restore.dump
 ### Restore-drill (раз в квартал и после каждого апгрейда)
 
 Цель — доказать, что офсайт-копия расшифровывается и разворачивается, а не
-только что файл существует. Выполнить шаги 1–2 выше, затем восстановить в
-отдельную базу того же пода:
+только что файл существует. Запускает пользователь (identity age читается из
+1P, нужен Touch ID):
 
 ```bash
-ssh germany-02 'sudo k3s kubectl -n hindsight exec -i hindsight-postgres-0 -c postgres -- sh -c \
-  "PGPASSWORD=\"\$POSTGRES_PASSWORD\" createdb -h 127.0.0.1 -U postgres hindsight_drill && \
-   PGPASSWORD=\"\$POSTGRES_PASSWORD\" pg_restore -h 127.0.0.1 -U postgres -d hindsight_drill --no-owner" < /tmp/restore.dump'
-# сравнить с живой базой: счётчики memory_units, documents, banks
-for db in hindsight hindsight_drill; do ssh germany-02 sudo k3s kubectl -n hindsight exec hindsight-postgres-0 -c postgres -- \
-  psql -U postgres -d $db -Atc "select (select count(*) from memory_units),(select count(*) from documents),(select count(*) from banks)"; done
-ssh germany-02 sudo k3s kubectl -n hindsight exec hindsight-postgres-0 -c postgres -- dropdb -U postgres hindsight_drill
+deploy/restore-drill.sh                 # последний объект в бакете
+deploy/restore-drill.sh --object <имя>  # конкретный
 ```
 
-Расхождение в пределах того, что записано после дампа, — норма. Пустая или
-нечитаемая копия — инцидент.
+Скрипт:
+
+1. находит последний `*.age` в `hindsight-backup/<host>/` (rclone на хосте с
+   конфигом из `/etc/hindsight-backup.env`, как у юнита бэкапа);
+2. берёт identity из Document `hindsight-backup age identity` во временный
+   файл 0600 на Mac; на хост она не попадает;
+3. `rclone cat | age -d | pg_restore` в новую базу `hindsight_drill` того же пода:
+   расшифрованный дамп не пишется на диск ни на Mac, ни на хосте;
+4. сравнивает число строк в `banks`, `documents`, `chunks`, `memory_units`,
+   `memory_links`, `entities`, `unit_entities`, `mental_models` живой базы и drill;
+5. удаляет `hindsight_drill` (и при сбое тоже).
+
+Расхождение в пределах того, что записано после дампа, — норма: в drill строк
+может быть меньше. Пустая таблица там, где в живой базе есть строки, больше
+строк, чем в живой, или упавший `pg_restore` — инцидент, скрипт выходит с
+ошибкой.
+
+## Smoke-тесты
+
+`deploy/smoke.sh` запускается с Mac агентом или пользователем. Токен клиента
+`agent` он читает через `agent-secret` из «Agent Access» и передаёт curl только
+через конфиг во временном каталоге. Каждая проверка печатает
+`PASS|FAIL|WARN <№> <описание> <факт>`, код выхода — число FAIL.
+
+| № | Что проверяет |
+|---|---|
+| 1 | `--snapshot FILE` / `--compare FILE [--allow-restarts]`: UID и restartCount подов; повторный `deploy.sh` не пересоздаёт поды, после перезагрузки хоста UID те же |
+| 2 | 401 без токена, с неверным токеном и на `/mcp/`; 200 на `GET /v1/default/banks` с токеном; 401 на UI без basic-auth |
+| 3 | 404 на `/metrics`, `/docs`, `/openapi.json`, `/redoc` |
+| 4 | на всех публичных адресах хоста закрыты 31888 и 5432 (FAIL), 6443 и 10250 — WARN (k3s, были до Hindsight) |
+| 5 | банк `smoke-<время>`: async retain двух русских фактов, recall по-русски и по-английски находит факт в top-3; банк удаляется в конце |
+| 6 | reflect даёт непустой ответ, `llm-requests/stats` банка показывает рост запросов и входных токенов |
+| 7 | MCP `tools/list` на `/mcp/<банк>/` непустой |
+| 8 | POST 40 MB → 413; 250 параллельных запросов с токеном → есть 429; после паузы снова 200 |
+| 9 | запускает `hindsight-backup.service`: свежий `.last-success`, свежий объект в Gcore с размером > 0 (`--skip-backup` — пропустить) |
+| 10 | сертификаты обоих имён: issuer (staging/prod), SAN, дней до конца; `--expect-prod` делает staging FAIL. Со staging-сертификатом остальные HTTPS-проверки идут с `-k` |
+
+429 появляется только с токеном: `return 401` в nginx срабатывает в фазе
+rewrite, раньше `limit_req`, поэтому запросы без токена лимит не считает.
+
+Идемпотентность деплоя и переживание перезагрузки:
+
+```bash
+deploy/smoke.sh --snapshot /tmp/pods.txt
+deploy/deploy.sh                                   # повтор без изменений
+deploy/smoke.sh --compare /tmp/pods.txt
+# после ночной перезагрузки хоста (04:16):
+deploy/smoke.sh --compare /tmp/pods.txt --allow-restarts
+```
 
 ## Мониторинг
 
