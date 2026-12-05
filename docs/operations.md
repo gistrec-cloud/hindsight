@@ -36,27 +36,37 @@ ssh germany-02 sudo k3s kubectl -n hindsight …
 - в аргументы команд и в вывод значения не попадают;
 - на хост они уходят через stdin ssh.
 
-Все записи лежат в хранилище **Gistrec Cloud**. Заводит их
-`deploy/init-1password.sh`:
+Серверные секреты лежат в хранилище **Gistrec Cloud**. Токены клиентов
+(`hindsight-clients`) лежат в **Agent Access**: агенты (smoke-тесты, бенчмарки,
+MCP-конфиги) читают их read-only service account'ом без Touch ID. Заводит все
+записи `deploy/init-1password.sh`, ключ LLM он спрашивает со скрытым вводом
+(или берёт по `--llm-key-ref`). Записи создаются только после того, как
+собраны и проверены все входные данные:
 
 ```bash
-deploy/init-1password.sh --ui-user <user>   # hindsight, hindsight-clients, документ с identity age
-deploy/init-1password.sh --s3 <путь к infra> # hindsight-backup-s3 (после terraform apply storage)
+# hindsight, hindsight-clients, документ с identity age
+deploy/init-1password.sh --ui-user <user> --acme-email <email> --llm-key-ref 'op://<vault>/<запись>/<поле>'
+# hindsight-backup-s3 (после terraform apply storage)
+deploy/init-1password.sh --s3 <путь к infra>
 ```
 
 Что делает скрипт:
 
 - генерирует ключи и токены клиентов (`openssl rand -hex 32`);
-- спрашивает ключ LLM (ввод скрыт) и email для Let's Encrypt; пароль UI
-  спрашивает `htpasswd -nB`;
+- ключ LLM берёт из другой записи 1P по `--llm-key-ref` (`op read` в pipe), а
+  без флага спрашивает со скрытым вводом; без флага и без терминала — ошибка;
+- email для Let's Encrypt берёт из `--acme-email` или спрашивает;
+- пароль UI генерирует (`openssl rand -base64 24` без `/+=`) и кладёт в поле
+  `ui_password`, bcrypt-строку делает `htpasswd -niB` с паролем на stdin; с
+  `--ask-ui-password` пароль спрашивает `htpasswd -nB`;
 - создаёт identity age (`age-keygen`, нужен `brew install age`), кладёт её в
   Document и записывает публичную часть в `backup_age_recipient`;
 - в режиме `--s3` берёт ключ storage из `terraform output` infra;
 - список полей берёт из `deploy/secrets.tpl.json`, существующие записи не
   трогает (сообщает «уже есть»);
-- значения не печатает и не передаёт в аргументах: JSON записи и identity
-  уходят в `op` через stdin, временная identity лежит в каталоге 0600 и
-  удаляется при выходе.
+- значения не печатает и не передаёт в аргументах: JSON записи уходит в `op`
+  через pipe, identity age — файлом из временного каталога 0700 (в аргументе
+  только путь), который удаляется при выходе.
 
 Справка по полям (что скрипт заводит и как получить значение вручную):
 
@@ -67,11 +77,12 @@ deploy/init-1password.sh --s3 <путь к infra> # hindsight-backup-s3 (пос�
 | | `db_password` | пароль роли `hindsight` в Postgres | `openssl rand -hex 32` |
 | | `pg_superuser_password` | пароль `postgres` (нужен initdb и дампу) | `openssl rand -hex 32` |
 | | `llm_api_key` | ключ Anthropic API, лучше с лимитом расходов | консоль Anthropic |
-| | `ui_htpasswd` | строка basic-auth UI `user:$2y$…` | `htpasswd -nB <user>` (пароль вводится интерактивно); сам пароль — отдельным полем для себя |
+| | `ui_htpasswd` | строка basic-auth UI `user:$2y$…` | `htpasswd -nB <user>` (пароль вводится интерактивно) |
+| | `ui_password` | пароль basic-auth UI для человека; `deploy.sh` его не читает | генерирует скрипт |
 | | `acme_email` | email аккаунта Let's Encrypt | |
 | | `backup_age_recipient` | публичный ключ age `age1…` | `age-keygen`, см. ниже |
 | `hindsight-backup-s3` | `access_key_id`, `secret_access_key` | ключ storage бэкапа | output terraform в infra: `s3_hindsight_backups_access_key` / `_secret_key` |
-| `hindsight-clients` | `omp-mac`, `claude-code`, `curl` | токены клиентов, имя поля = имя клиента | `openssl rand -hex 32` на каждого |
+| `hindsight-clients` (хранилище **Agent Access**) | `omp-mac`, `claude-code`, `curl`, `agent` | токены клиентов, имя поля = имя клиента; агенты читают их read-only service account'ом (`agent-secret`, [clients.md](clients.md#токены)) | `openssl rand -hex 32` на каждого |
 | `hindsight-backup age identity` (Document) | | приватный ключ age; `deploy.sh` его не читает | файл `age-keygen` целиком |
 
 Правила для ручной правки:
@@ -94,8 +105,8 @@ lego проверяет HTTP-01 по публичному имени. Без з�
 1. **Infra.** Storage бэкапа (terraform gcore), k3s с `nodeport-addresses`,
    DNS-записи `hindsight` и `hindsight-ui` на хост. Проверить через DoH:
    `curl -s 'https://dns.google/resolve?name=hindsight.gistrec.cloud&type=A'`.
-2. **1Password.** `deploy/init-1password.sh --ui-user <user>`, а после
-   apply storage ещё `deploy/init-1password.sh --s3 <путь к infra>`.
+2. **1Password.** `deploy/init-1password.sh --ui-user <user> --acme-email <email> --llm-key-ref op://…`,
+   а после apply storage ещё `deploy/init-1password.sh --s3 <путь к infra>`.
 3. **Образ.** Первую версию пакета `hindsight-api-onnx` опубликовал infra
    (до переноса сборки сюда). Поэтому пакет приватный и привязан к
    `gistrec-cloud/infra`, а в `api_image` сейчас закреплена именно та сборка
@@ -129,7 +140,7 @@ lego проверяет HTTP-01 по публичному имени. Без з�
 
 ```bash
 curl -s -o /dev/null -w '%{http_code}\n' https://hindsight.gistrec.cloud/health   # 401: токена нет
-printf 'header = "Authorization: Bearer %s"\n' "$(security find-generic-password -a "$USER" -s hindsight-curl -w)" |
+printf 'header = "Authorization: Bearer %s"\n' "$(~/Projects/agent-guard/agent-access/agent-secret 'op://Agent Access/hindsight-clients/curl')" |
   curl -s -o /dev/null -w '%{http_code}\n' --config - https://hindsight.gistrec.cloud/health   # 200 (503: Postgres недоступен)
 curl -s -o /dev/null -w '%{http_code}\n' https://hindsight.gistrec.cloud/metrics  # 404
 curl -s -o /dev/null -w '%{http_code}\n' https://hindsight-ui.gistrec.cloud/      # 401: basic-auth
