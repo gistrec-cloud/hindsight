@@ -95,9 +95,16 @@ account'ом без Touch ID. Это делают два скрипта поль
   `project-decisions-<repo>` на репозиторий. У них trigger
   `refresh_after_consolidation: true`, и это главный неочевидный источник
   расходов LLM.
-- На первом ходе делает recall, каждые `retainEveryNTurns` ходов — retain с
-  `async: true`. Если сервер недоступен, записи ложатся в outbox
-  `~/.omp/agent/hindsight-outbox/`, а `/memory enqueue` досылает их.
+- На первом ходе делает recall (на банке `gistrec` около 5,5 с), каждые
+  `retainEveryNTurns` ходов — retain с `async: true`. Если сервер недоступен,
+  записи ложатся в outbox `~/.omp/agent/hindsight-outbox/`, а `/memory enqueue`
+  досылает их.
+- На выходе из сессии делает retain оставшихся ходов, если есть хотя бы один
+  ход, независимо от `retainEveryNTurns`. Так в банк попадают и разовые
+  `omp -p`, и сессии, упавшие на ошибке модели. Subagent отдельно не
+  сохраняются. Скриптовые и тестовые запуски в репозитории с памятью делают с
+  `HINDSIGHT_AUTO_RETAIN=false` (это `hindsight.autoRetain`): recall
+  остаётся, retain нет.
 
 Настройку делает `clients/omp.sh`. Его запускает пользователь: агенту закрыты
 `~/.omp/agent/.env` и каталоги `.omp/`.
