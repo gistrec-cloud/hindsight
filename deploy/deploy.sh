@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Деплой Hindsight на k3s-хост (deploy/config.yaml): рендер манифестов, запись в
-# каталог auto-deploy k3s по ssh, ожидание секретов и rollout, таймер бэкапа.
+# каталог auto-deploy k3s по ssh, ожидание применения и rollout, таймер бэкапа.
 # Идемпотентен: файл на хосте переписывается, только если изменился.
 #
 #   deploy/deploy.sh                         секреты из 1Password (op), деплой
@@ -135,18 +135,22 @@ put() {
   log "обновлён $host:$dest"
 }
 
-# wait_for DESC SECONDS CMD...: повторять CMD, пока не выйдет с 0.
-wait_for() {
-  local desc="$1" timeout="$2" start=$SECONDS
-  shift 2
-  until "$@" >/dev/null 2>&1; do
-    ((SECONDS - start < timeout)) || die "не дождались: $desc"
+# applied FILE DEST: ждать, пока k3s применит именно записанную версию файла.
+# Контроллер auto-deploy опрашивает каталог раз в ~15 с; AddOn (имя = имя файла
+# без .yaml) он создаёт до применения, а sha256 файла в spec.checksum пишет
+# только после успешного применения всех объектов (k3s pkg/deploy/controller.go).
+# Без этого ожидания rollout status сразу после записи падал с NotFound.
+applied() {
+  local addon sum have start=$SECONDS
+  addon="$(basename "$2" .yaml)"
+  sum="$(shasum -a 256 "$1" | cut -d' ' -f1)"
+  until have="$(k -n kube-system get addon "$addon" -o 'jsonpath={.spec.checksum}' 2>/dev/null)" && [[ "$have" == "$sum" ]]; do
+    if ((SECONDS - start >= 180)); then
+      k -n kube-system get events --field-selector "involvedObject.kind=Addon,involvedObject.name=$addon" >&2 || true
+      die "k3s не применил $2 за 180 с (события AddOn выше)"
+    fi
     sleep 3
   done
-}
-
-secret_synced() {
-  [[ "$(k -n "$namespace" get secret "$1" -o 'jsonpath={.metadata.annotations.hindsight\.gistrec\.cloud/checksum}')" == "$2" ]]
 }
 
 remote sudo -n test -d "$(conf k3s_manifests_dir)" || die "на $host нет каталога манифестов k3s (или sudo -n не работает)"
@@ -155,16 +159,12 @@ units_changed=0
 while IFS=$'\t' read -r kind src dst mode <&3; do
   if put "$dest/$src" "$dst" "$mode" && [[ "$kind" == backup-unit ]]; then units_changed=1; fi
   case "$kind" in
-    base)
-      wait_for "namespace $namespace" 120 k get namespace "$namespace"
-      ;;
-    secrets)
-      # Поды стартуют с аннотацией новой суммы; секрет должен успеть раньше.
-      while IFS=$'\t' read -r secret sum <&4; do
-        wait_for "Secret $secret" 120 secret_synced "$secret" "$sum"
-      done 4<"$dest/checksums.tsv"
+    base | secrets)
+      # Секреты — раньше подов: поды стартуют с аннотацией новой суммы.
+      applied "$dest/$src" "$dst"
       ;;
     workloads)
+      applied "$dest/$src" "$dst"
       log "ожидание rollout"
       k -n "$namespace" rollout status statefulset/hindsight-postgres --timeout=600s >&2
       for d in hindsight-api hindsight-cp hindsight-edge; do

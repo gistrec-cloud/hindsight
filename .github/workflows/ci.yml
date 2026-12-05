@@ -29,8 +29,13 @@ jobs:
           cm = next(d for d in docs if d and d["kind"] == "ConfigMap" and "lego.sh" in d.get("data", {}))
           open("out/lego.sh", "w").write(cm["data"]["lego.sh"])
           EOF
-          shellcheck deploy/deploy.sh deploy/init-1password.sh out/host/hindsight-backup.sh
+          shellcheck deploy/deploy.sh deploy/init-1password.sh deploy/edge-test.sh out/host/hindsight-backup.sh
           shellcheck --shell=sh out/lego.sh
+
+      # nginx и lego из config.yaml (по digest) с отрендеренным конфигом: nginx -t
+      # и запросы к поднятому edge, lego.sh доходит до ACME-сервера.
+      - name: Edge in real images
+        run: deploy/edge-test.sh
 
       - name: Actionlint
         run: |
