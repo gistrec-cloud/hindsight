@@ -255,6 +255,20 @@ def take_portions(pool: dict[str, list[dict]], sizes) -> list[list[dict]]:
     return portions
 
 
+def steps(portion: list[dict], limit: int) -> list[list[dict]]:
+    """Чанки порции подряд, шагами не больше limit исходных токенов (минимум чанк на шаг)."""
+    out, cur, n = [], [], 0
+    for c in portion:
+        if cur and n + c["tokens"] > limit:
+            out.append(cur)
+            cur, n = [], 0
+        cur.append(c)
+        n += c["tokens"]
+    if cur:
+        out.append(cur)
+    return out
+
+
 def make_queries(ingested: list[dict], n: int) -> list[dict]:
     """Вопросы по загруженным чанкам: ~35% RU, ~35% EN, ~30% кросс-языковые."""
     rng = random.Random(7)
@@ -536,8 +550,12 @@ class Bench:
         if not self.retain_rows:
             return []
         return ["## 2. Retain", "",
-                f"Исходные токены: {self.tok.method}. Время — от первого запроса до пустой очереди "
-                "(retain и consolidation), stats — разница до и после порции.", "",
+                f"Исходные токены: {self.tok.method}. Порция уходит шагами не больше "
+                f"{self.a.step_tokens:,} исходных токенов: шаг отправлен → очередь пуста → stats перестали "
+                "меняться → бюджет. Следующий шаг идёт, только если потраченное плюс его прогноз "
+                f"(большая из прогнозной и фактической цены) ×{self.a.gate_margin:g} укладывается в бюджет. "
+                "«До пустой очереди» — сумма по шагам от отправки до пустой очереди (retain и "
+                "consolidation), без ожидания stats; stats — разница до и после порции.", "",
                 md_table(["исходных токенов", "документов", "отправка, с", "до пустой очереди, с",
                           "LLM-вызовов", "ошибок", "input", "из них cached", "output", "$",
                           "$ на 1k исходных", "failed ops (всего)"], self.retain_rows), "",
@@ -552,6 +570,21 @@ class Bench:
         if self.spent > self.a.budget:
             raise BudgetExceeded(f"оценка по stats ${self.spent:.3f} > бюджета ${self.a.budget:g}")
         return snap
+
+    def gate(self, step: list[dict], done_src: int):
+        """Шаг retain идёт, только если потраченное плюс его прогноз ×gate_margin
+        укладывается в бюджет. Цена за исходный токен — большая из прогнозной и
+        фактической по прошлым шагам (retain и consolidation вместе): запоздавшие
+        или нулевые stats не должны превращать прогноз в ноль."""
+        src = sum(c["tokens"] for c in step)
+        per_token = cost({"input": FORECAST_IN_PER_1K / 1000, "output": FORECAST_OUT_PER_1K / 1000,
+                          "cached": 0}, self.price)
+        if done_src:
+            per_token = max(per_token, (self.spent - self.retain_start_spent) / done_src)
+        est = per_token * src * self.a.gate_margin
+        if self.spent + est > self.a.budget:
+            raise BudgetExceeded(f"потрачено ${self.spent:.3f}, прогноз шага {src:,} токенов ${est:.3f} "
+                                 f"(×{self.a.gate_margin:g}) не укладывается в бюджет ${self.a.budget:g}")
 
     def ops_count(self, status: str) -> int:
         return self.api.get(f"{self.bp}/operations?status={status}&limit=1")["total"]
@@ -632,27 +665,37 @@ class Bench:
         if sampler:
             sampler.phase = "retain"
         retain_rows, op_rows, fresh_lat = self.retain_rows, self.op_rows, None
+        self.check_budget()
+        self.retain_start_spent = self.spent
+        retain_src = 0
         for portion in portions:
             src = sum(c["tokens"] for c in portion)
-            before = self.check_budget()
-            t0 = time.perf_counter()
-            for i in range(0, len(portion), 20):
-                items = [{
-                    "content": c["text"], "document_id": c["doc_id"],
-                    "context": f"Wikipedia ({c['lang']}): {c['title']} — {c['section'] or 'введение'}",
-                    "tags": [f"lang:{c['lang']}", "bench"],
-                    "metadata": {"source": "wikipedia", "title": c["title"]},
-                } for c in portion[i:i + 20]]
-                # operation_id делает повтор той же пачки безопасным: сервер не создаст вторую операцию.
-                api.post(f"{self.bp}/memories",
-                         {"items": items, "async": True, "operation_id": str(uuid.uuid4())}, timeout=120)
-            submit = time.perf_counter() - t0
-            self.wait_idle()
-            wall = time.perf_counter() - t0
-            after = self.stable_snapshot()
+            before = self.stable_snapshot()
+            submit = wall = 0.0
+            for step in steps(portion, a.step_tokens):
+                self.gate(step, retain_src)
+                t0 = time.perf_counter()
+                for i in range(0, len(step), 20):
+                    items = [{
+                        "content": c["text"], "document_id": c["doc_id"],
+                        "context": f"Wikipedia ({c['lang']}): {c['title']} — {c['section'] or 'введение'}",
+                        "tags": [f"lang:{c['lang']}", "bench"],
+                        "metadata": {"source": "wikipedia", "title": c["title"]},
+                    } for c in step[i:i + 20]]
+                    # operation_id делает повтор той же пачки безопасным: сервер не создаст вторую операцию.
+                    api.post(f"{self.bp}/memories",
+                             {"items": items, "async": True, "operation_id": str(uuid.uuid4())}, timeout=120)
+                submit += time.perf_counter() - t0
+                self.wait_idle()
+                wall += time.perf_counter() - t0
+                # stats пишутся с запаздыванием: бюджет — только по устоявшимся.
+                after = self.stable_snapshot()
+                self.spent = cost(after["total"], self.price)
+                retain_src += sum(c["tokens"] for c in step)
+                if self.spent > a.budget:
+                    raise BudgetExceeded(f"оценка по stats ${self.spent:.3f} > бюджета ${a.budget:g}")
             d = snap_diff(before, after)
             c_ = cost(d["total"], self.price)
-            self.spent = cost(after["total"], self.price)
             failed = self.ops_count("failed")
             t = d["total"]
             retain_rows.append([f"{src:,}", len(portion), f"{submit:.1f}", f"{wall:.0f}", t["calls"], t["errors"],
@@ -661,8 +704,6 @@ class Bench:
             for name, s in sorted(d["ops"].items()):
                 op_rows.append([f"{src:,}", name, s["calls"], f"{s['input']:,}", f"{s['cached']:,}",
                                 f"{s['output']:,}", f"{cost(s, self.price):.4f}"])
-            if self.spent > a.budget:
-                raise BudgetExceeded(f"оценка по stats ${self.spent:.3f} > бюджета ${a.budget:g}")
             if fresh_lat is None:
                 fresh_lat = self.recall_once(queries[0])[0]
                 self.cold.append(f"Первый recall на свежем банке (после порции {src:,} токенов): "
@@ -763,7 +804,11 @@ def main():
     ap.add_argument("--secret-helper", default=DEFAULT_SECRET_HELPER, help="скрипт, печатающий токен по ссылке")
     ap.add_argument("--secret-ref", default=DEFAULT_SECRET_REF, help="ссылка 1Password на токен клиента")
     ap.add_argument("--cafile", help="CA для TLS (например, корни LE staging, пока сертификат staging)")
-    ap.add_argument("--budget", type=float, default=4.0, help="жёсткий стоп, $ по llm-requests/stats")
+    ap.add_argument("--budget", type=float, default=4.0, help="стоп, $ по llm-requests/stats (см. --gate-margin)")
+    ap.add_argument("--step-tokens", type=int, default=10_000,
+                    help="шаг retain, исходных токенов: после шага — пустая очередь, stats, бюджет")
+    ap.add_argument("--gate-margin", type=float, default=2.0,
+                    help="запас к прогнозу шага (большая из прогнозной и фактической цены прошлых шагов)")
     ap.add_argument("--force", action="store_true", help="запускать, даже если прогноз выше бюджета")
     ap.add_argument("--price-input", type=float, default=HAIKU_PRICE["input"], help="$ / 1M input")
     ap.add_argument("--price-output", type=float, default=HAIKU_PRICE["output"], help="$ / 1M output")
