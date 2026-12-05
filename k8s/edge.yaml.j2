@@ -29,7 +29,9 @@ http {
     scgi_temp_path /tmp/scgi;
 
     # Клиентский bearer → имя клиента; пустое имя = 401. В API уходит общий
-    # tenant-ключ (upstream-auth.conf), клиентам он не выдаётся.
+    # tenant-ключ (upstream-auth.conf), клиентам он не выдаётся. Ключ карты —
+    # "Bearer " + 64 hex = 71 байт: в корзину по умолчанию (64) не влезает.
+    map_hash_bucket_size 128;
     map $http_authorization $hindsight_client {
         default "";
         include /etc/nginx/secret/clients.map;
@@ -195,14 +197,15 @@ proxy_set_header X-Forwarded-Proto https;
 #!/bin/sh
 # Выпуск и продление сертификатов edge: HTTP-01 через webroot, который отдаёт
 # nginx этого же пода. `lego run` сам решает, выпускать, продлевать или ничего
-# не делать. Нет DNS или :80 недоступен — повтор через 20 минут (лимит LE на
-# неудачные проверки — 5 в час на имя).
+# не делать. Первая попытка сразу после старта; нет DNS или :80 недоступен —
+# повтор через 20 минут (лимит LE на неудачные проверки — 5 в час на имя).
+# Бинарь в образе goacme/lego — /lego, в PATH его нет.
 set -u
 while :; do
   ok=1
   for d in {{ api_host }} {{ ui_host }}; do
-    lego run --accept-tos --email "$ACME_EMAIL" --server "$ACME_SERVER" --path "$LEGO_PATH" \
-      --http --http.webroot /acme -d "$d" || ok=0
+    /lego run --accept-tos --email "$ACME_EMAIL" --server "$ACME_SERVER" --path "$LEGO_PATH" \
+      --http --http.webroot /acme --domains "$d" || ok=0
   done
   if [ "$ok" = 1 ]; then sleep 43200; else sleep 1200; fi
 done

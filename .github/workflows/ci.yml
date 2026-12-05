@@ -32,6 +32,11 @@ jobs:
           shellcheck deploy/*.sh out/host/hindsight-backup.sh
           shellcheck --shell=sh out/lego.sh
 
+      # nginx и lego из config.yaml (по digest) с отрендеренным конфигом: nginx -t
+      # и запросы к поднятому edge, lego.sh доходит до ACME-сервера.
+      - name: Edge in real images
+        run: deploy/edge-test.sh
+
       - name: Actionlint
         run: |
           bash <(curl -sSfL https://raw.githubusercontent.com/rhysd/actionlint/v1.7.12/scripts/download-actionlint.bash) 1.7.12
