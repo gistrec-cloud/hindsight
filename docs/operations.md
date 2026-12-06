@@ -245,7 +245,9 @@ ssh -t germany-02 sudo k3s kubectl -n hindsight exec -it hindsight-postgres-0 --
 Каждую ночь в 02:40, вне окна перезагрузки хоста в 04:15:
 
 1. `pg_dump -Fc` в поде Postgres;
-2. проверка `pg_restore -l`;
+2. проверка полным чтением `pg_restore -f /dev/null` (падает на обрезанном
+   файле; `pg_restore -l` читает только оглавление и обрезанный дамп
+   пропускает);
 3. запись в `/var/backups/hindsight/hindsight-<ts>.dump`;
 4. шифрование age;
 5. выгрузка в `hindsight-backup/<host>/`.
@@ -255,6 +257,8 @@ ssh -t germany-02 sudo k3s kubectl -n hindsight exec -it hindsight-postgres-0 --
 netdata (filecheck в infra).
 
 Лог: `ssh germany-02 sudo journalctl -u hindsight-backup.service -n 50`.
+Прогон ограничен `TimeoutStartSec=30min`: зависший юнит иначе остался бы в
+`activating`, и таймер не запускал бы новые прогоны до перезагрузки хоста.
 
 ### Восстановление
 

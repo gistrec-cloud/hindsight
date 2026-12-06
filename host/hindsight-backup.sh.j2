@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # {{ generated_by }}
 # Ночной дамп Hindsight: pg_dump -Fc внутри пода Postgres (версия клиента = версия
-# сервера), проверка оглавления pg_restore -l, затем age и выгрузка офсайт.
+# сервера), проверка полным чтением pg_restore -f /dev/null, затем age и выгрузка офсайт.
 # Пароль берётся из окружения контейнера и в список процессов хоста не попадает.
 # Дамп пишется в .partial и переименовывается только после проверки: оборванный
 # pg_dump иначе оставил бы правдоподобный, но неполный файл.
@@ -27,8 +27,12 @@ if ! "${KUBECTL[@]}" exec "$POD" -c postgres -- sh -c \
   exit 1
 fi
 
-if ! "${KUBECTL[@]}" exec -i "$POD" -c postgres -- pg_restore -l < "$tmp" > /dev/null; then
-  echo "FAIL: pg_restore -l rejects $(basename "$tmp")" >&2
+# Полное чтение: pg_restore разбирает все блоки данных и падает на обрезанном
+# файле. `pg_restore -l` читает только оглавление: обрезанный дамп он пропускает,
+# а `kubectl exec -i` с непрочитанным остатком stdin (дамп больше буферов
+# потока) висит до kill.
+if ! "${KUBECTL[@]}" exec -i "$POD" -c postgres -- pg_restore -f /dev/null < "$tmp"; then
+  echo "FAIL: pg_restore cannot read $(basename "$tmp")" >&2
   rm -f "$tmp"
   exit 1
 fi
