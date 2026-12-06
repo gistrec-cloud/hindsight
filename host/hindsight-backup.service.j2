@@ -9,5 +9,9 @@ Type=oneshot
 # Необязательный (ведущий -): файла нет, когда офсайт выключен.
 EnvironmentFile=-/etc/hindsight-backup.env
 ExecStart=/usr/local/bin/hindsight-backup.sh
+# У oneshot по умолчанию таймаута нет: зависший прогон держал бы юнит в
+# activating, и таймер не запускал бы новый до перезагрузки хоста. Прогон идёт
+# секунды; по таймауту systemd убивает всю группу, .partial уберёт ротация.
+TimeoutStartSec=30min
 Nice=10
 IOSchedulingClass=idle
