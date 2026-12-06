@@ -20,12 +20,14 @@
 #
 # retainContext с именем репозитория omp отправляет с каждым retain. Сервер
 # кладёт его в промпт извлечения фактов и в колонку context документа и факта,
-# так видно, из какого репозитория факт. Имя — как projectLabel в omp.
+# так видно, из какого репозитория факт. Имя — путь репозитория относительно
+# HINDSIGHT_PROJECTS_DIR (по умолчанию ~/Projects): edalle/backend, infra.
 #
 # Токен не печатается и не попадает в аргументы команд (printf — встроенная).
 set -euo pipefail
 
 ENV_FILE="$HOME/.omp/agent/.env"
+PROJECTS_DIR="${HINDSIGHT_PROJECTS_DIR:-$HOME/Projects}"
 SECRET="${AGENT_SECRET:-$HOME/Projects/agent-guard/agent-access/agent-secret}"
 TOKEN_REF="op://Agent Access/hindsight-clients/omp-mac"
 UNTRUSTED=("$HOME/Projects/bug-hunt")
@@ -88,17 +90,30 @@ cmd_token() {
   echo "==> $ENV_FILE: HINDSIGHT_API_TOKEN = omp-mac${cur:+, прежнее значение — HINDSIGHT_CLOUD_API_TOKEN}"
 }
 
-# repo_label DIR — имя репозитория, как projectLabel в omp
-# (src/hindsight/bank.ts): основной checkout (у linked worktree — основного
-# репозитория), вне git — сам каталог; в нижнем регистре.
+# repo_label DIR — имя репозитория для retainContext: путь основного checkout
+# (у linked worktree — основного репозитория, вне git — самого DIR)
+# относительно PROJECTS_DIR, в нижнем регистре: edalle/backend, mcp/mcp-vk-ads.
+# Вне PROJECTS_DIR — имя каталога, как projectLabel в omp. Одного имени мало:
+# backend, front, imports и telegram в edalle ничего не говорят о проекте.
 repo_label() {
-  local root
+  local root base
   root="$(git -C "$1" worktree list --porcelain 2>/dev/null | sed -n '1s/^worktree //p')"
-  [[ -n $root ]] || root=$1
-  basename "$root" | tr '[:upper:]' '[:lower:]'
+  # Явные проверки: внутри $(…) bash 3.2 не наследует set -e.
+  root="$(cd "${root:-$1}" 2>/dev/null && pwd -P)" || return 1
+  base="$(cd "$PROJECTS_DIR" 2>/dev/null && pwd -P)" || base=
+  if [[ -n $base && $root == "$base"/* ]]; then
+    root=${root#"$base"/}
+  else
+    root="$(basename "$root")"
+  fi
+  printf '%s' "$root" | tr '[:upper:]' '[:lower:]'
 }
 
-retain_context() { printf 'omp: %s' "$(repo_label "$1")"; }
+retain_context() {
+  local label
+  label="$(repo_label "$1")" || return 1
+  printf 'omp: %s' "$label"
+}
 
 # plan_config FILE CONTEXT [OUT] — текст FILE с memory.backend: hindsight и
 # hindsight.retainContext: CONTEXT; без OUT только проверка. Разбор

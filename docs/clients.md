@@ -146,9 +146,14 @@ clients/omp.sh check ~/Projects/infra      # что omp видит в катал
     false`, таймауты под реранкер на CPU; список — `SETTINGS` в скрипте);
   - в `DIR/.omp/config.yml` — `memory.backend: hindsight` и
     `hindsight.retainContext: "omp: <репозиторий>"`, а `.omp/` в
-    `info/exclude` репозитория. Имя репозитория — как у omp в
-    `per-project-tagged`: основной checkout (у worktree — основного
-    репозитория), в нижнем регистре.
+    `info/exclude` репозитория. Имя репозитория — путь основного checkout (у
+    worktree — основного репозитория) относительно `~/Projects`, в нижнем
+    регистре: `omp: edalle/backend`, `omp: infra`. Вне `~/Projects` — имя
+    каталога. Корень меняет `HINDSIGHT_PROJECTS_DIR`. Одного имени каталога, как
+    у omp в `per-project-tagged`, мало: `backend`, `front`, `imports` и
+    `telegram` в `edalle` ничего не говорят о проекте. Если правило имени
+    поменялось, повторный `enable` переписывает `retainContext`, когда в файле
+    только свои ключи, и отказывает, когда рядом чужие.
 - **`check [DIR…]`** печатает, что omp видит в каталоге: `memory.backend` и
   `hindsight.apiUrl`/`bankId`/`scoping`/`retainContext` через
   `omp config get`.
