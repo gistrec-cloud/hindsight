@@ -124,10 +124,15 @@ clients/omp.sh check ~/Projects/infra      # что omp видит в катал
   меняя, если каталог лежит внутри недоверенной зоны (`UNTRUSTED`, bug-hunt)
   или его `.omp/config.yml` нельзя безопасно поправить. Файл разбирается как
   YAML (PyYAML):
-  - нет файла, пустой или только комментарии — блок `memory` дописывается;
-  - известный старый блок Cloud (`memory.backend`, `hindsight.apiUrl`/`bankId`/
-    `scoping`/`globalScope`) заменяется целиком, иначе его `hindsight.*`
-    перекрыли бы общие;
+  - нет файла, пустой или только комментарии — блок дописывается;
+  - уже включено (`memory.backend: hindsight` и тот же `retainContext`) —
+    файл не трогается, повторный запуск ничего не меняет;
+  - `memory.backend: hindsight` без `hindsight` (включено до
+    `retainContext`) — дописывается блок `hindsight`, остальное сохраняется;
+  - файл только из своих ключей (`memory.backend`, `hindsight.apiUrl`/
+    `bankId`/`scoping`/`globalScope`/`retainContext`: старый блок Cloud или
+    `retainContext` с другим именем) заменяется целиком, иначе его
+    `hindsight.*` перекрыли бы общие;
   - словарь без `memory`/`hindsight` — блок дописывается к тексту, комментарии
     и формат сохраняются;
   - всё остальное — отказ: не YAML, несколько документов, не словарь,
@@ -139,8 +144,14 @@ clients/omp.sh check ~/Projects/infra      # что omp видит в катал
   - в общий `~/.omp/agent/config.yml` через `omp config set` настройки
     `hindsight.*` (банк `gistrec`, `scoping: global`, `mentalModelAutoSeed:
     false`, таймауты под реранкер на CPU; список — `SETTINGS` в скрипте);
-  - в `DIR/.omp/config.yml` — `memory.backend: hindsight`, а `.omp/` в
-    `info/exclude` репозитория.
+  - в `DIR/.omp/config.yml` — `memory.backend: hindsight` и
+    `hindsight.retainContext: "omp: <репозиторий>"`, а `.omp/` в
+    `info/exclude` репозитория. Имя репозитория — как у omp в
+    `per-project-tagged`: основной checkout (у worktree — основного
+    репозитория), в нижнем регистре.
+- **`check [DIR…]`** печатает, что omp видит в каталоге: `memory.backend` и
+  `hindsight.apiUrl`/`bankId`/`scoping`/`retainContext` через
+  `omp config get`.
 
 Почему по репозиториям, а не общим `memory.backend: hindsight` с исключением
 для bug-hunt: omp читает проектный `.omp/config.yml` только из каталога запуска,
@@ -150,6 +161,17 @@ clients/omp.sh check ~/Projects/infra      # что omp видит в катал
 каталог без своего `memory.backend` (подкаталог, worktree, незнакомый
 репозиторий) остаётся на общем бэкенде (mnemopi). Токен доверенного банка в
 `.env` от этого не изолирован (см. права в начале).
+
+Зачем `retainContext`. В `global` omp сохраняет без тегов, в metadata документа
+только `session_id`, поэтому без контекста не видно, из какого репозитория
+факт. omp отправляет `retainContext` с каждым retain (автоматическим и из
+инструментов `retain`/`learn`), значение из проектного `.omp/config.yml`
+перекрывает общее `omp`. Сервер кладёт его строкой `Context:` в промпт
+извлечения фактов и в колонку `context` документа (`retain_params`) и факта
+(`memory_units`): по ней находится всё сохранённое из одного репозитория.
+Recall выигрывает, только если модель впишет проект в текст факта: omp
+показывает агенту текст, тип и дату без `context`, а консолидация context
+исходных фактов не передаёт. Факты, сохранённые раньше, остаются с `omp`.
 
 Если omp подключает Hindsight как MCP-сервер, токен не нужно хранить в файле:
 значение заголовка задаётся командой

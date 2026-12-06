@@ -8,7 +8,8 @@
 #                                Cloud) остаётся как HINDSIGHT_CLOUD_API_TOKEN.
 #   clients/omp.sh enable DIR…   память omp в репозиториях DIR → банк gistrec:
 #                                настройки hindsight.* — в общий конфиг (omp config
-#                                set), memory.backend: hindsight — в DIR/.omp/config.yml.
+#                                set), в DIR/.omp/config.yml — memory.backend:
+#                                hindsight и hindsight.retainContext "omp: <репо>".
 #   clients/omp.sh check [DIR…]  что omp видит в DIR: memory.backend и hindsight.*
 #
 # Память включается по репозиториям, а не общим memory.backend: omp читает
@@ -16,6 +17,10 @@
 # bug-hunt не закрыло бы склонированные туда чужие репозитории. Каталог без
 # своего memory.backend остаётся на общем (mnemopi); hindsight.* в общем конфиге
 # без него ни на что не влияют. Каталоги внутри UNTRUSTED enable отвергает.
+#
+# retainContext с именем репозитория omp отправляет с каждым retain. Сервер
+# кладёт его в промпт извлечения фактов и в колонку context документа и факта,
+# так видно, из какого репозитория факт. Имя — как projectLabel в omp.
 #
 # Токен не печатается и не попадает в аргументы команд (printf — встроенная).
 set -euo pipefail
@@ -83,25 +88,50 @@ cmd_token() {
   echo "==> $ENV_FILE: HINDSIGHT_API_TOKEN = omp-mac${cur:+, прежнее значение — HINDSIGHT_CLOUD_API_TOKEN}"
 }
 
-# plan_config FILE [OUT] — текст FILE с memory.backend: hindsight; без OUT только
-# проверка. Разбор структурный (PyYAML), всё непонятное — отказ без записи:
-# - нет файла, пустой или только комментарии — блок memory дописывается;
-# - известный старый блок Cloud (memory.backend, hindsight.apiUrl/bankId/
-#   scoping/globalScope) заменяется целиком, иначе его hindsight.* перекрыли бы
+# repo_label DIR — имя репозитория, как projectLabel в omp
+# (src/hindsight/bank.ts): основной checkout (у linked worktree — основного
+# репозитория), вне git — сам каталог; в нижнем регистре.
+repo_label() {
+  local root
+  root="$(git -C "$1" worktree list --porcelain 2>/dev/null | sed -n '1s/^worktree //p')"
+  [[ -n $root ]] || root=$1
+  basename "$root" | tr '[:upper:]' '[:lower:]'
+}
+
+retain_context() { printf 'omp: %s' "$(repo_label "$1")"; }
+
+# plan_config FILE CONTEXT [OUT] — текст FILE с memory.backend: hindsight и
+# hindsight.retainContext: CONTEXT; без OUT только проверка. Разбор
+# структурный (PyYAML), всё непонятное — отказ без записи:
+# - нет файла, пустой или только комментарии — блок дописывается;
+# - уже включено с тем же CONTEXT — текст не меняется;
+# - memory.backend: hindsight без hindsight (включено до retainContext) —
+#   дописывается блок hindsight, остальное сохраняется;
+# - файл только из своих ключей (memory.backend, hindsight.apiUrl/bankId/
+#   scoping/globalScope/retainContext: старый блок Cloud или другой
+#   retainContext) заменяется целиком, иначе его hindsight.* перекрыли бы
 #   общий конфиг;
 # - словарь без memory/hindsight — блок дописывается к тексту (комментарии и
 #   формат сохраняются).
 # Результат всегда разбирается заново и сравнивается с ожидаемым словарём.
 plan_config() {
   python3 - "$@" <<'EOF'
+import json
 import sys
 from pathlib import Path
 
 import yaml
 
-src, out = Path(sys.argv[1]), (sys.argv[2] if len(sys.argv) > 2 else None)
-BLOCK = "memory:\n  backend: hindsight\n"
-OLD = {"memory": {"backend"}, "hindsight": {"apiUrl", "bankId", "scoping", "globalScope"}}
+src, ctx = Path(sys.argv[1]), sys.argv[2]
+out = sys.argv[3] if len(sys.argv) > 3 else None
+MEMORY = {"backend": "hindsight"}
+HS = {"retainContext": ctx}
+WANT = {"memory": MEMORY, "hindsight": HS}
+# Строка JSON — допустимый скаляр YAML в двойных кавычках.
+HS_BLOCK = f"hindsight:\n  retainContext: {json.dumps(ctx)}\n"
+BLOCK = "memory:\n  backend: hindsight\n" + HS_BLOCK
+# Свои ключи: старый блок Cloud и блок этого скрипта.
+OURS = {"memory": {"backend"}, "hindsight": {"apiUrl", "bankId", "scoping", "globalScope", "retainContext"}}
 
 
 def fail(msg):
@@ -113,22 +143,24 @@ try:
     data = yaml.safe_load(text)
 except yaml.YAMLError as e:
     fail(f"не разбирается как YAML ({type(e).__name__})")
-append = text + ("" if not text or text.endswith("\n") else "\n") + BLOCK
+sep = "" if not text or text.endswith("\n") else "\n"
 if data is None:
-    new, want = append, {"memory": {"backend": "hindsight"}}
+    new, want = text + sep + BLOCK, WANT
 elif not isinstance(data, dict):
     fail("верхний уровень не словарь")
-elif set(data) <= set(OLD):
-    for key, value in data.items():
-        if not isinstance(value, dict) or not set(value) <= OLD[key]:
-            fail(f"в {key} не только {', '.join(sorted(OLD[key]))}")
-    new, want = BLOCK, {"memory": {"backend": "hindsight"}}
-elif data.get("memory") == {"backend": "hindsight"} and "hindsight" not in data:
+elif data.get("memory") == MEMORY and data.get("hindsight") == HS:
     new, want = text, data  # уже включено
+elif data.get("memory") == MEMORY and "hindsight" not in data:
+    new, want = text + sep + HS_BLOCK, dict(data, hindsight=HS)  # включено до retainContext
+elif set(data) <= set(OURS):
+    for key, value in data.items():
+        if not isinstance(value, dict) or not set(value) <= OURS[key]:
+            fail(f"в {key} не только {', '.join(sorted(OURS[key]))}")
+    new, want = BLOCK, WANT
 elif "memory" in data or "hindsight" in data:
     fail("memory/hindsight вместе с другими ключами")
 else:
-    new, want = append, dict(data, memory={"backend": "hindsight"})
+    new, want = text + sep + BLOCK, dict(data, **WANT)
 try:
     ok = yaml.safe_load(new) == want
 except yaml.YAMLError:
@@ -142,30 +174,37 @@ EOF
 
 # Абсолютный путь DIR, если в него можно включить память; иначе выход.
 check_dir() {
-  local dir u
+  local dir u ctx
   dir="$(cd "$1" 2>/dev/null && pwd -P)" || die "нет каталога $1"
   for u in "${UNTRUSTED[@]}"; do
     u="$(cd "$u" 2>/dev/null && pwd -P)" || continue
     [[ $dir == "$u" || $dir == "$u"/* ]] && die "$dir внутри недоверенной зоны $u"
   done
   # Явный exit: внутри $(…) bash 3.2 не наследует set -e.
-  plan_config "$dir/.omp/config.yml" || exit 1
+  ctx="$(retain_context "$dir")" || exit 1
+  plan_config "$dir/.omp/config.yml" "$ctx" || exit 1
   printf '%s' "$dir"
 }
 
 write_dir() {
-  local dir=$1 f="$1/.omp/config.yml" tmp exclude
+  local dir=$1 f="$1/.omp/config.yml" tmp exclude ctx
+  ctx="$(retain_context "$dir")" || exit 1
   mkdir -p "$dir/.omp"
   tmp="$(mktemp "$f.XXXXXX")"
-  plan_config "$f" "$tmp" || { rm -f "$tmp"; exit 1; }
-  mv "$tmp" "$f"
+  plan_config "$f" "$ctx" "$tmp" || { rm -f "$tmp"; exit 1; }
+  if [[ -f $f ]] && cmp -s "$tmp" "$f"; then
+    rm -f "$tmp"
+    echo "    $f (без изменений)"
+  else
+    mv "$tmp" "$f"
+    echo "    $f"
+  fi
   if git -C "$dir" rev-parse --git-dir >/dev/null 2>&1 && ! git -C "$dir" check-ignore -q .omp/config.yml; then
     exclude="$(git -C "$dir" rev-parse --git-path info/exclude)"
     [[ $exclude == /* ]] || exclude="$dir/$exclude"
     mkdir -p "$(dirname "$exclude")"
     echo '.omp/' >>"$exclude"
   fi
-  echo "    $f"
 }
 
 cmd_enable() {
@@ -204,8 +243,8 @@ cmd_check() {
   (($#)) || set -- .
   for d; do
     echo "== $d"
-    for k in memory.backend hindsight.apiUrl hindsight.bankId hindsight.scoping; do
-      printf '   %-20s %s\n' "$k" "$(cd "$d" && omp config get "$k" 2>/dev/null)"
+    for k in memory.backend hindsight.apiUrl hindsight.bankId hindsight.scoping hindsight.retainContext; do
+      printf '   %-24s %s\n' "$k" "$(cd "$d" && omp config get "$k" 2>/dev/null)"
     done
   done
 }
