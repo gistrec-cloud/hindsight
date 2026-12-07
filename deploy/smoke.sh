@@ -355,7 +355,8 @@ c="$(code_of --config "$work/auth" "$API/health")"
 check 8.3 "после паузы снова 200" "$c" "$([[ $c == 200 ]] && echo 0 || echo 1)"
 
 # Банк smoke удаляется до бэкапа (9): иначе его строки попадают в копию, и
-# restore-drill по ней видит лишний банк. Не удалился — его добьёт cleanup.
+# restore-drill по ней видит лишний банк. Не удалился — бэкап не запускается,
+# а $bank остаётся для повторного DELETE в cleanup.
 call DELETE "/v1/default/banks/$bank"
 check 9.0 "банк $bank удалён до бэкапа" "$code" "$([[ $code == 2?? ]] && echo 0 || echo 1)"
 [[ $code == 2?? ]] && bank=""
@@ -363,6 +364,8 @@ check 9.0 "банк $bank удалён до бэкапа" "$code" "$([[ $code ==
 # ── 9. бэкап ──
 if ((skip_backup)); then
   warn 9 "бэкап" "пропущен (--skip-backup)"
+elif [[ -n "$bank" ]]; then
+  fail 9.1 "бэкап" "не запущен: банк $bank не удалён (9.0), копия попала бы с ним"
 else
   bdir="$(conf backup_dir)"
   if remote "sudo -n systemctl start hindsight-backup.service"; then
