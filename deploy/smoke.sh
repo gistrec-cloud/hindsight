@@ -354,6 +354,12 @@ sleep 10
 c="$(code_of --config "$work/auth" "$API/health")"
 check 8.3 "после паузы снова 200" "$c" "$([[ $c == 200 ]] && echo 0 || echo 1)"
 
+# Банк smoke удаляется до бэкапа (9): иначе его строки попадают в копию, и
+# restore-drill по ней видит лишний банк. Не удалился — его добьёт cleanup.
+call DELETE "/v1/default/banks/$bank"
+check 9.0 "банк $bank удалён до бэкапа" "$code" "$([[ $code == 2?? ]] && echo 0 || echo 1)"
+[[ $code == 2?? ]] && bank=""
+
 # ── 9. бэкап ──
 if ((skip_backup)); then
   warn 9 "бэкап" "пропущен (--skip-backup)"
