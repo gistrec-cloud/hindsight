@@ -31,8 +31,7 @@ claude-opus-5-5, zero provider errors.
 ### Questions
 
 - 60 questions about past work: decisions, agreements, outcomes, incidents.
-  Source: 7 omp sessions across 6 repositories, all of them stored in the
-  memory bank.
+  Source: 7 omp sessions, all of them stored in the memory bank.
 - 20 questions come unchanged from a 20-pair pilot, with no selection by its
   results. For the other 40, a model generated 95 candidates from the
   transcripts, a filter with no access to results dropped duplicates and
@@ -46,10 +45,10 @@ claude-opus-5-5, zero provider errors.
 - **A**: omp with Hindsight: recall on the first turn, mental models, memory
   tools. `hindsight.autoRetain: false`, so the runs don't land in the bank.
 - **B**: `memory.backend: off`.
-- Shared: the question's repository as cwd, the default model, all tools, file
-  memory in `MEMORY.md` and access to the session archive. Flags
-  `--max-time 8m` and `--max-cost 3`, a separate `--session-dir` per run. Each
-  question carries an instruction not to change anything.
+- Shared: the source session's working directory as cwd, the default model,
+  all tools, file memory in `MEMORY.md` and access to the session archive.
+  Flags `--max-time 8m` and `--max-cost 3`, a separate `--session-dir` per
+  run. Each question carries an instruction not to change anything.
 - 2 repeats per arm, random run order, 4 runs in parallel.
 
 ### Metrics and analysis
@@ -67,16 +66,14 @@ claude-opus-5-5, zero provider errors.
 
 - These are questions about past context, not arbitrary tasks, so this is the
   best case for memory. All source sessions are in the bank.
-- The effect depends on the repository: budget savings range from −1% (7
-  questions from one repository) to 71% (4 questions from another).
+- The effect depends on the source session: budget savings range from −1% (7
+  questions from one session) to 71% (4 questions from another).
 - One user, one model, 60 questions. The same model wrote the reference
   answers and judged.
 - The budget excludes the advisor (not visible in `--mode json`) and
   Hindsight's own background spend on retain and consolidation. On the full
   day of 2026-12-07 that was $0.77, so Hindsight pays for itself from about 5
   past-context questions a day.
-- One repository was excluded: the model transport returned 403 to its
-  requests in both arms.
 - The session where the test was prepared also ended up in the bank. Its facts
   showed up in recall for two questions. Without those two questions the
   budget saving is 46%, tool calls 71%, accuracy 88.4% vs 83.6%.
