@@ -1,82 +1,87 @@
-# A/B: omp с Hindsight и без
+# A/B: omp with and without Hindsight
 
-Замер 2026-12-08: сколько бюджета, вызовов модели и вызовов инструментов
-экономит память агенту на вопросах о прошлой работе и не теряется ли при
-этом точность. Протокол зафиксирован до прогона.
+Measured on 2026-12-08: how much budget, how many model calls and how many
+tool calls agent memory saves on questions about past work, and whether
+accuracy suffers. The protocol was fixed before the runs.
 
-## Результат
+## Results
 
-240 прогонов `omp -p` (60 вопросов × 2 ветки × 2 повтора), модель
-claude-opus-5-5, ошибок провайдера 0.
+240 `omp -p` runs (60 questions × 2 arms × 2 repeats), model
+claude-opus-5-5, zero provider errors.
 
-| Метрика | С Hindsight | Без Hindsight | Экономия | 95% ДИ | Вопросов, где A лучше / хуже | p |
+| Metric | With Hindsight | Without Hindsight | Saving | 95% CI | Questions where A is better / worse | p |
 |---|---|---|---|---|---|---|
-| Бюджет основного агента | $22.60 | $42.12 | 46% | 35–56% | 46 / 14 | < 0.001 |
-| Вызовы модели | 342 | 868 | 61% | 53–67% | 55 / 1 | < 0.001 |
-| Вызовы инструментов | 288 | 1027 | 72% | 64–79% | 57 / 2 | < 0.001 |
-| Входные токены | 15.1M | 42.7M | 65% | 55–73% | 55 / 5 | < 0.001 |
-| Время | 76 мин | 110 мин | 31% | 15–45% | 37 / 22 | < 0.001 |
-| Точность (слепой судья) | 88.8% | 84.2% | +4.6 п.п. | −2.5…+12.1 п.п. | 14 / 9 | 0.29 |
+| Main-agent budget | $22.60 | $42.12 | 46% | 35–56% | 46 / 14 | < 0.001 |
+| Model calls | 342 | 868 | 61% | 53–67% | 55 / 1 | < 0.001 |
+| Tool calls | 288 | 1027 | 72% | 64–79% | 57 / 2 | < 0.001 |
+| Input tokens | 15.1M | 42.7M | 65% | 55–73% | 55 / 5 | < 0.001 |
+| Wall time | 76 min | 110 min | 31% | 15–45% | 37 / 22 | < 0.001 |
+| Accuracy (blind judge) | 88.8% | 84.2% | +4.6 pp | −2.5 to +12.1 pp | 14 / 9 | 0.29 |
 
-- Вопрос в среднем стоит $0.19 с Hindsight и $0.35 без него.
-- Точность не хуже. Разница в пользу Hindsight статистически не значима.
-- Без памяти агент ищет то же самое в `MEMORY.md`, в архиве сессий и даже на
-  сервере. В одном прогоне он пошёл по SSH читать логи nginx: ответ стоил
-  $2.18 и 7 минут, а с Hindsight тот же вопрос стоил $0.21 и 34 с.
+- An average question costs $0.19 with Hindsight and $0.35 without it.
+- Accuracy does not drop. The difference in favour of Hindsight is not
+  statistically significant.
+- Without memory the agent looks for the same facts in `MEMORY.md`, in the
+  session archive and even on the server. In one run it went over SSH to read
+  nginx logs: the answer took 7 minutes and $2.18. With Hindsight the same
+  question took 34 s and $0.21.
 
-## Протокол
+## Protocol
 
-### Вопросы
+### Questions
 
-- 60 вопросов о прошлой работе: решения, договорённости, итоги, инциденты.
-  Источник: 7 сессий omp в 6 репозиториях, все они сохранены в банке.
-- 20 вопросов взяты из пилота на 20 парах целиком, без отбора по его
-  результату. Ещё 40: модель сгенерировала 95 кандидатов по транскриптам,
-  фильтр без доступа к результатам отбросил дубли и неоднозначные, 40
-  выбраны случайно (seed 20261208) по квотам на сессию.
-- Эталон и ключевые пункты взяты из транскрипта на конец сессии.
+- 60 questions about past work: decisions, agreements, outcomes, incidents.
+  Source: 7 omp sessions across 6 repositories, all of them stored in the
+  memory bank.
+- 20 questions come unchanged from a 20-pair pilot, with no selection by its
+  results. For the other 40, a model generated 95 candidates from the
+  transcripts, a filter with no access to results dropped duplicates and
+  ambiguous ones, and 40 were drawn at random (seed 20261208) with a quota per
+  session.
+- Reference answers and key points come from the transcript as of the end of
+  the session.
 
-### Ветки
+### Arms
 
-- **A**: omp с Hindsight: recall на первом ходу, mental models,
-  инструменты памяти. `hindsight.autoRetain: false`, чтобы прогоны не
-  попадали в банк.
+- **A**: omp with Hindsight: recall on the first turn, mental models, memory
+  tools. `hindsight.autoRetain: false`, so the runs don't land in the bank.
 - **B**: `memory.backend: off`.
-- Общее: репозиторий вопроса как cwd, модель по умолчанию, все инструменты,
-  файловая память `MEMORY.md` и доступ к архиву сессий. Флаги `--max-time 8m`
-  и `--max-cost 3`, отдельный `--session-dir` на прогон. К вопросу дописан
-  запрет на изменения.
-- 2 повтора на ветку, порядок прогонов случайный, 4 параллельно.
+- Shared: the question's repository as cwd, the default model, all tools, file
+  memory in `MEMORY.md` and access to the session archive. Flags
+  `--max-time 8m` and `--max-cost 3`, a separate `--session-dir` per run. Each
+  question carries an instruction not to change anything.
+- 2 repeats per arm, random run order, 4 runs in parallel.
 
-### Метрики и анализ
+### Metrics and analysis
 
-- Стоимость, токены и вызовы модели взяты из `usage` сообщений в
-  `--mode json`. Вызовы инструментов считаются по `toolCall` в ответах модели.
-- Точность: судья (claude-opus-5-5) не знает ветку и сверяет ответ с
-  эталоном. correct = 1, partial = 0.5, wrong = 0. Вердикты двух повторов
-  одного вопроса совпадают в 87% случаев.
-- Единица анализа: вопрос, значения двух повторов усредняются внутри ветки.
-  Экономия считается как 1 − ΣA/ΣB, 95% ДИ бутстрэпом по вопросам.
-  p — парный перестановочный тест по знакам разностей, 200 000 перестановок.
+- Cost, tokens and model calls come from message `usage` in `--mode json`.
+  Tool calls are counted from `toolCall` blocks in model replies.
+- Accuracy: the judge (claude-opus-5-5) does not know the arm and checks the
+  answer against the reference. correct = 1, partial = 0.5, wrong = 0.
+  Verdicts for the two repeats of a question agree in 87% of cases.
+- Unit of analysis: the question; the two repeats are averaged within an arm.
+  Saving is 1 − ΣA/ΣB with a 95% CI from a bootstrap over questions. p comes
+  from a paired sign-flip permutation test with 200,000 permutations.
 
-## Ограничения
+## Limitations
 
-- Это вопросы о прошлом контексте, а не произвольные задачи, то есть лучший
-  сценарий для памяти. Все исходные сессии лежат в банке.
-- Эффект зависит от репозитория: экономия бюджета от −1% (7 вопросов из одного
-  репозитория) до 71% (4 вопроса из другого).
-- Один пользователь, одна модель, 60 вопросов. Эталоны и судья — та же модель.
-- В бюджет не входят advisor (в `--mode json` его не видно) и фоновые
-  расходы самого Hindsight на retain и consolidation. За полный день 7.12
-  они составили $0.77, поэтому Hindsight окупается примерно с 5 вопросов о
-  прошлом контексте в день.
-- Один репозиторий исключён: транспорт к модели отвечал 403 на его запросы в
-  обеих ветках.
-- Сессия, в которой готовился замер, тоже попала в банк. Её факты нашлись в
-  recall двух вопросов. Без этих вопросов экономия бюджета 46%, вызовов
-  инструментов 71%, точность 88.4% против 83.6%.
+- These are questions about past context, not arbitrary tasks, so this is the
+  best case for memory. All source sessions are in the bank.
+- The effect depends on the repository: budget savings range from −1% (7
+  questions from one repository) to 71% (4 questions from another).
+- One user, one model, 60 questions. The same model wrote the reference
+  answers and judged.
+- The budget excludes the advisor (not visible in `--mode json`) and
+  Hindsight's own background spend on retain and consolidation. On the full
+  day of 2026-12-07 that was $0.77, so Hindsight pays for itself from about 5
+  past-context questions a day.
+- One repository was excluded: the model transport returned 403 to its
+  requests in both arms.
+- The session where the test was prepared also ended up in the bank. Its facts
+  showed up in recall for two questions. Without those two questions the
+  budget saving is 46%, tool calls 71%, accuracy 88.4% vs 83.6%.
 
-## Данные
+## Data
 
-Вопросы, эталоны и сырые прогоны в репозиторий не входят: в них
-содержимое закрытых сессий.
+Questions, reference answers and raw runs are not in the repository: they
+contain private session content.
