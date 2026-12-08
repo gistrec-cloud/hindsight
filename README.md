@@ -40,7 +40,7 @@ netdata ──меш──► адрес в меше:31888 (hostPort API: /healt
 | `host/` | бэкап на хосте: скрипт, systemd service и timer, env |
 | `deploy/` | `deploy.sh`, `render.py`, `check.py`, `config.yaml`, ссылки на секреты `secrets.tpl.json` |
 | `ops/netdata/health.d/` | алерты на метрики API (подключаются из infra) |
-| `docs/` | эксплуатация, клиенты, миграция из Cloud, модели |
+| `docs/` | эксплуатация, клиенты, миграция из Cloud, модели, [A/B памяти omp](docs/memory-ab.md) |
 
 ## Быстрый старт
 
