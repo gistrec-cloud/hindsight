@@ -49,9 +49,12 @@ CLAUDE_DIR = os.path.join(HOME, ".claude")
 CLAUDE_JSON = os.path.join(HOME, ".claude.json")
 UNTRUSTED = [os.path.join(PROJECTS, "bug-hunt")]
 PREFIX = "claude-memory:"
-# omp пишет сессию документом с ID сессии (UUID, иногда с -<ms>): это
-# транскрипты, а не импортированные заметки.
-SESSION_ID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(-\d+)?$")
+# Транскрипты сессий, а не импортированные заметки: omp пишет сессию документом
+# с ID сессии (UUID, иногда с -<ms>), плагин Claude Code — conversation:<id>.
+SESSION_ID = re.compile(r"^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(-\d+)?|conversation:.*)$")
+# Edge отвергает путь с %-кодами (deploy/render.py), поэтому документ читается
+# по ID, только если тот целиком из допустимых в пути символов.
+PATH_SAFE = re.compile(r"^[A-Za-z0-9._~:@!$&'()*+,;=-]+$")
 BATCH_BYTES = 48_000
 IN_FLIGHT = 3
 
@@ -204,11 +207,13 @@ class Bank:
                 return docs
 
     def text(self, doc_id):
-        return (self.call("GET", "/documents/" + urllib.parse.quote(doc_id, safe="")) or {}).get("original_text") or ""
+        return (self.call("GET", "/documents/" + doc_id) or {}).get("original_text") or ""
 
     def wait(self, op_id):
+        if not PATH_SAFE.match(op_id):
+            die(f"ID операции с недопустимыми в пути символами: {op_id!r}")
         while True:
-            st = self.call("GET", "/operations/" + urllib.parse.quote(op_id, safe=""))
+            st = self.call("GET", "/operations/" + op_id)
             if st.get("status") in ("completed", "failed", "cancelled"):
                 return st
             time.sleep(5)
@@ -216,7 +221,9 @@ class Bank:
 
 def plan(bank, all_notes):
     docs = bank.documents()
-    candidates = [i for i in docs if not i.startswith(PREFIX) and not SESSION_ID.match(i)]
+    others = [i for i in docs if not i.startswith(PREFIX) and not SESSION_ID.match(i)]
+    candidates = [i for i in others if PATH_SAFE.match(i) and ".." not in i]
+    unreadable = sorted(set(others) - set(candidates))
     with concurrent.futures.ThreadPoolExecutor(8) as ex:
         texts = dict(zip(candidates, ex.map(bank.text, candidates)))
     by_text = {}
@@ -236,7 +243,7 @@ def plan(bank, all_notes):
             ({"id": i, "share": round(len(s & mine) / len(s), 2)} for i, s in sh.items()
              if len(s & mine) / len(s) >= 0.5 and i not in n.get("legacy", [])),
             key=lambda x: -x["share"])[:5]
-    return len(docs), len(candidates)
+    return len(docs), len(candidates), unreadable
 
 
 def batches(items):
@@ -296,7 +303,7 @@ def main():
     by_slug = roots(a.dirs or enabled_dirs())
     all_notes = notes(by_slug)
     bank = Bank(a.url, token)
-    total, cand = plan(bank, all_notes)
+    total, cand, unreadable = plan(bank, all_notes)
     count = {}
     for n in all_notes:
         count[n["status"]] = count.get(n["status"], 0) + 1
@@ -304,6 +311,8 @@ def main():
     print(f"    каталогов {len(by_slug)}, заметок {len(all_notes)}: "
           + ", ".join(f"{k} {v}" for k, v in sorted(count.items())))
     print(f"    похожи на документы без стабильного ID: {sum(1 for n in all_notes if n['similar'])}")
+    if unreadable:
+        print(f"    не сверены (ID нельзя передать в пути без %-кодов): {len(unreadable)}")
 
     failed = []
     if a.apply:
@@ -313,7 +322,8 @@ def main():
 
     report = a.report or f"/tmp/import-notes-{dt.datetime.now().strftime('%Y%m%d-%H%M%S')}.json"
     with open(report, "w") as f:
-        json.dump([{k: v for k, v in n.items() if k != "text"} for n in all_notes], f, ensure_ascii=False, indent=1)
+        json.dump({"notes": [{k: v for k, v in n.items() if k != "text"} for n in all_notes],
+                   "unreadable_documents": unreadable}, f, ensure_ascii=False, indent=1)
     print(f"    отчёт: {report}")
     if failed:
         die(f"не записано {len(failed)} заметок, см. result/error в отчёте")
