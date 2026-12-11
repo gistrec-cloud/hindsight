@@ -2,13 +2,17 @@
 # Claude Code → этот Hindsight: MCP-сервер hindsight-gistrec (банк gistrec) в
 # local scope каждого доверенного репозитория (docs/clients.md#claude-code).
 #
-#   clients/claude-code.sh enable DIR…   подключить hindsight-gistrec в DIR
-#                                        (claude mcp add-json --scope local);
-#                                        запись с тем же именем, но другим
-#                                        значением заменяется.
-#   clients/claude-code.sh check [DIR…]  что лежит под hindsight-gistrec в DIR
-#                                        (same, other, absent) и принято ли там
-#                                        доверие к рабочей области.
+#   clients/claude-code.sh enable DIR…      подключить hindsight-gistrec в DIR
+#                                           (claude mcp add-json --scope local)
+#                                           и выключить там авто-память Claude
+#                                           Code; запись с тем же именем, но
+#                                           другим значением заменяется.
+#   clients/claude-code.sh memory-off DIR…  только выключить авто-память в DIR,
+#                                           без MCP, сервера и токена.
+#   clients/claude-code.sh check [DIR…]     что лежит под hindsight-gistrec в DIR
+#                                           (same, other, absent), принято ли там
+#                                           доверие к рабочей области и выключена
+#                                           ли авто-память (memory-on, memory-off).
 #
 # Local, а не user scope: user открыл бы банк во всех проектах, включая
 # bug-hunt, где агенты читают чужой код. Каталоги внутри UNTRUSTED enable
@@ -21,6 +25,13 @@
 # доверия (projects[DIR].hasTrustDialogAccepted); без него MCP получает 401.
 # Доверие ставит пользователь при первом интерактивном запуске claude в DIR,
 # скрипт его не трогает и только сообщает.
+#
+# Авто-память Claude Code (~/.claude/projects/<slug>/memory/) в каталоге с
+# банком дублирует его. Её выключает autoMemoryEnabled: false в
+# .claude/settings.local.json корня репозитория (у worktree основного checkout,
+# вне git самого DIR): этот файл Claude Code читает при запуске из любого
+# подкаталога. Остальные ключи файла не меняются. Без авто-памяти Claude Code
+# не загружает и MEMORY.md в начале сессии.
 set -euo pipefail
 
 NAME=hindsight-gistrec
@@ -88,6 +99,39 @@ check_dir() {
   printf '%s' "$dir"
 }
 
+# Каталог, чей .claude/settings.local.json Claude Code читает в $1: корень
+# основного checkout (первая запись git worktree list), вне git — сам $1.
+settings_root() {
+  local root
+  if root="$(git -C "$1" worktree list --porcelain 2>/dev/null)"; then
+    root="${root%%$'\n'*}"
+    printf '%s' "${root#worktree }"
+  else
+    printf '%s' "$1"
+  fi
+}
+
+# autoMemoryEnabled для каталога $1: «off», если в local settings стоит false,
+# иначе «on». С «set» вторым аргументом сначала записывает туда false.
+auto_memory() {
+  python3 - "$(settings_root "$1")/.claude/settings.local.json" "${2:-}" <<'EOF'
+import json, os, sys
+path, op = sys.argv[1:]
+cfg = {}
+if os.path.exists(path):
+    with open(path) as f:
+        cfg = json.load(f)
+if op == "set" and cfg.get("autoMemoryEnabled") is not False:
+    cfg["autoMemoryEnabled"] = False
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path + ".tmp", "w") as f:
+        json.dump(cfg, f, indent=2, ensure_ascii=False)
+        f.write("\n")
+    os.replace(path + ".tmp", path)
+print("off" if cfg.get("autoMemoryEnabled") is False else "on")
+EOF
+}
+
 cmd_enable() {
   local d s note dirs=()
   (($#)) || die "нужен хотя бы один каталог: clients/claude-code.sh enable DIR…"
@@ -100,14 +144,28 @@ cmd_enable() {
     s="$(state "$d")"
     note=""
     [[ ${s#* } == trusted ]] || note=" (доверие не принято: helper заработает после диалога при первом запуске claude здесь)"
-    case "${s% *}" in
-      same) echo "    $d: уже$note"; continue ;;
-      other) (cd "$d" && claude mcp remove --scope local "$NAME" >/dev/null) ;;
-    esac
-    (cd "$d" && claude mcp add-json --scope local "$NAME" "$WANT" >/dev/null)
-    s="$(state "$d")"
-    [[ ${s% *} == same ]] || die "$d: после claude mcp add-json запись не совпала с ожидаемой"
+    if [[ ${s% *} == same ]]; then
+      note=": уже$note"
+    else
+      if [[ ${s% *} == other ]]; then
+        (cd "$d" && claude mcp remove --scope local "$NAME" >/dev/null)
+      fi
+      (cd "$d" && claude mcp add-json --scope local "$NAME" "$WANT" >/dev/null)
+      s="$(state "$d")"
+      [[ ${s% *} == same ]] || die "$d: после claude mcp add-json запись не совпала с ожидаемой"
+    fi
+    auto_memory "$d" set >/dev/null
     echo "    $d$note"
+  done
+}
+
+cmd_memory_off() {
+  local d dirs=()
+  (($#)) || die "нужен хотя бы один каталог: clients/claude-code.sh memory-off DIR…"
+  for d; do dirs+=("$(check_dir "$d")"); done
+  for d in "${dirs[@]}"; do
+    auto_memory "$d" set >/dev/null
+    echo "    $d: $(settings_root "$d")/.claude/settings.local.json"
   done
 }
 
@@ -117,13 +175,14 @@ cmd_check() {
   for d; do
     d="$(cd "$d" 2>/dev/null && pwd -P)" || die "нет каталога $d"
     s="$(state "$d")"
-    printf '   %-7s %-10s %s\n' "${s% *}" "${s#* }" "$d"
+    printf '   %-7s %-10s memory-%-4s %s\n' "${s% *}" "${s#* }" "$(auto_memory "$d")" "$d"
   done
 }
 
 case "${1:-}" in
   enable) shift; cmd_enable "$@" ;;
   check) shift; cmd_check "$@" ;;
+  memory-off) shift; cmd_memory_off "$@" ;;
   -h | --help) usage ;;
   *) usage >&2; exit 2 ;;
 esac
