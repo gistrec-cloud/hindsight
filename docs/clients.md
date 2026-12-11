@@ -263,7 +263,8 @@ printf '{"Authorization":"Bearer %s"}\n' "$token"
 
 ```bash
 clients/claude-code.sh enable ~/Projects/infra ~/Projects/edalle/edalle-foodops
-clients/claude-code.sh check ~/Projects/infra   # same/other/absent и доверие
+clients/claude-code.sh memory-off ~/Projects/askads   # только авто-память, без токена
+clients/claude-code.sh check ~/Projects/infra   # same/other/absent, доверие, авто-память
 ```
 
 `enable` сначала проверяет все каталоги (внутри `UNTRUSTED` — отказ) и что
@@ -272,6 +273,14 @@ clients/claude-code.sh check ~/Projects/infra   # same/other/absent и дове�
 `{"type":"http","url":"https://hindsight.gistrec.cloud/mcp/gistrec/","headersHelper":"…/hindsight-mcp-headers"}`.
 Совпадающая запись не трогается, запись с тем же именем и другим значением
 заменяется. Путь к helper меняет `HINDSIGHT_MCP_HEADERS`.
+
+Ещё `enable` выключает в каталоге авто-память Claude Code: пишет
+`"autoMemoryEnabled": false` в `.claude/settings.local.json` корня
+репозитория (у worktree основного checkout, вне git самого каталога) и не
+трогает остальные ключи файла. Иначе Claude Code ведёт заметки в
+`~/.claude/projects/<slug>/memory/` параллельно банку. Без авто-памяти он не
+загружает и `MEMORY.md` в начале сессии. В каталогах, где банк уже подключён,
+то же делает `memory-off`, без сервера и токена.
 
 `headersHelper` Claude Code запускает только в каталоге, где принят диалог
 доверия к рабочей области (`projects[DIR].hasTrustDialogAccepted` в
