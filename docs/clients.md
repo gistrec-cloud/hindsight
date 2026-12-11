@@ -243,7 +243,7 @@ cron без новых фактов сервер пропускает. Самы�
 
 ## Claude Code
 
-### MCP напрямую (без хуков и авто-retain)
+### MCP
 
 Hindsight отдаёт MCP по Streamable HTTP на `/mcp/<bank>/`, по одному банку на
 подключение. Токен отдаёт `headersHelper`, поэтому он не лежит ни в одном
@@ -263,8 +263,8 @@ printf '{"Authorization":"Bearer %s"}\n' "$token"
 
 ```bash
 clients/claude-code.sh enable ~/Projects/infra ~/Projects/edalle/edalle-foodops
-clients/claude-code.sh memory-off ~/Projects/askads   # только авто-память, без токена
-clients/claude-code.sh check ~/Projects/infra   # same/other/absent, доверие, авто-память
+clients/claude-code.sh settings ~/Projects/askads   # только local settings, без токена
+clients/claude-code.sh check ~/Projects/infra   # MCP, доверие, авто-память, хуки
 ```
 
 `enable` сначала проверяет все каталоги (внутри `UNTRUSTED` — отказ) и что
@@ -274,13 +274,15 @@ clients/claude-code.sh check ~/Projects/infra   # same/other/absent, довер�
 Совпадающая запись не трогается, запись с тем же именем и другим значением
 заменяется. Путь к helper меняет `HINDSIGHT_MCP_HEADERS`.
 
-Ещё `enable` выключает в каталоге авто-память Claude Code: пишет
-`"autoMemoryEnabled": false` в `.claude/settings.local.json` корня
-репозитория (у worktree основного checkout, вне git самого каталога) и не
-трогает остальные ключи файла. Иначе Claude Code ведёт заметки в
-`~/.claude/projects/<slug>/memory/` параллельно банку. Без авто-памяти он не
-загружает и `MEMORY.md` в начале сессии. В каталогах, где банк уже подключён,
-то же делает `memory-off`, без сервера и токена.
+Ещё `enable` пишет local settings: `.claude/settings.local.json` корня
+репозитория (у worktree основного checkout, вне git самого каталога).
+Claude Code читает этот файл при запуске из любого подкаталога репозитория,
+но не из вложенного чужого репозитория. Туда идут
+`"autoMemoryEnabled": false` (иначе Claude Code ведёт заметки в
+`~/.claude/projects/<slug>/memory/` параллельно банку и сам грузит
+`MEMORY.md`) и три хука плагина (ниже). Остальные ключи файла не меняются.
+В каталогах, где MCP уже подключён, то же делает `settings`, без сервера и
+токена.
 
 `headersHelper` Claude Code запускает только в каталоге, где принят диалог
 доверия к рабочей области (`projects[DIR].hasTrustDialogAccepted` в
@@ -295,47 +297,74 @@ Dynamic Client Registration. Доверие принимают сами при �
 - Набор инструментов задаёт сервер (`mcp_enabled_tools`): без `update_bank`,
   `delete_bank`, `clear_memories` и страниц.
 
-### Плагин `@vectorize-io/hindsight-coding-agents` (хуки и авто-retain)
+### Плагин `@vectorize-io/hindsight-coding-agents`: recall и запись сессий
+
+MCP сам ничего не пишет: за 37 сессий Claude Code в доверенных каталогах
+(06.12–11.12) не было ни одного `retain`. Запись сессий и recall в начале
+делают хуки плагина:
 
 ```bash
-npx @vectorize-io/hindsight-coding-agents install claude-code \
-  --server self-hosted --api-url https://hindsight.gistrec.cloud
+op read 'op://Agent Access/hindsight-clients/claude-code' | clients/claude-code.sh plugin
+clients/claude-code.sh settings DIR…   # хуки и opt-in в каталогах, где MCP уже есть
 ```
 
-`~/.hindsight/coding-agent.json` (chmod 600), согласованный с omp:
+`plugin` не запускает установщик пакета: тот вешает хуки на все проекты в
+`~/.claude/settings.json`, регистрирует свой MCP в user scope и ставит скиллы.
+Вместо этого `npm pack` нужной версии (`PLUGIN_VERSION`) распаковывается в
+`~/.hindsight/coding-agents`, а хуки (`SessionStart`, `UserPromptSubmit`,
+`Stop`) попадают только в local settings доверенных репозиториев. Плагин
+сопоставляет `optInPaths` по префиксу, поэтому граница держится на local
+settings: во вложенном чужом репозитории хуков нет.
 
-```jsonc
-{
-  "serverMode": "self-hosted",
-  "apiUrl": "https://hindsight.gistrec.cloud",
-  "apiToken": "<токен claude-code>",   // не через HINDSIGHT_API_TOKEN: это имя читает omp
-  "optInOnly": true,
-  "optInPaths": ["~/Projects/infra", "~/Projects/edalle"],   // только доверенные каталоги, не ~/Projects (bug-hunt)
-  "mapPathToBank": {
-    "/Users/<user>/Projects/infra": "gistrec",
-    "/Users/<user>/Projects/edalle": "gistrec"
-  },
-  "autoInject": "recall",               // без LLM на первом промпте
-  "autoSeed": false,
-  "gitIngest": "none",
-  "codebaseSurvey": false,
-  "pages": {
-    "Component map": false,
-    "Core concepts": false,
-    "Conventions and patterns": false,
-    "Key decisions and rationale": false,
-    "Initiatives and enhancements": false
-  },
-  "manageBankConfig": false             // hindsightai/hindsight#7020: меняет извлечение для всех клиентов банка
-}
-```
+Токен приходит одной строкой stdin, проверяется запросом к банку и только
+потом пишется в `~/.hindsight/coding-agent.json` (chmod 600). Плагин не
+умеет брать токен из helper, а имя `HINDSIGHT_API_TOKEN` занято omp. Конфиг:
+
+- `apiUrl` явно: без него плагин шлёт токен в Hindsight Cloud;
+- `bankId: gistrec`, `optInOnly`, `optInPaths` = корни каталогов с MCP
+  `hindsight-gistrec` (`settings` дописывает новые);
+- `autoInject: recall` (`budget: mid`, 1024 токена, как у omp), без LLM на
+  первом промпте;
+- `retainContext` начинается с `claude-code: {gitProject}` (имя корня
+  репозитория), `retainMetadata` = `client`, `project`: так факты сессии
+  привязаны к проекту, как `omp: <путь>` у omp;
+- выключены `writeTools` (`hindsight_ingest_document` строит ID документа из
+  заголовка, и одинаковые заголовки разных проектов затёрли бы друг друга),
+  `autoSeed`, `gitIngest`, `codebaseSurvey`, страницы, `manageBankConfig`
+  (hindsightai/hindsight#7020: меняет извлечение для всех клиентов банка) и
+  `autoUpdate` (рантайм с токеном не обновляется из npm сам).
 
 Особенности:
 
 - Без `retainTags` и `recallTags` записи идут без тегов, как у omp в
   `scoping: global`.
-- Каждый Stop хука пишет сессию обратно. Это тот же класс расходов, что
-  `autoRetain` у omp.
+- Каждый Stop пишет транскрипт сессии одним документом с заменой. Это тот же
+  класс расходов, что `autoRetain` у omp.
+- Worktree доверенного репозитория получает хуки и opt-in основного
+  checkout, где бы он ни лежал.
+
+### Файловая память
+
+До банка Claude Code и omp вели заметки в `~/.claude/projects/<slug>/memory/`.
+`clients/import-notes.py` переносит их в банк:
+
+```bash
+op read 'op://Agent Access/hindsight-clients/agent' | clients/import-notes.py            # отчёт, без записи
+op read 'op://Agent Access/hindsight-clients/agent' | clients/import-notes.py --apply
+```
+
+Каждая заметка становится документом `claude-memory:<slug>:<файл>` с
+`update_mode: replace`, временем файла и `metadata.sha256`, поэтому повторный
+запуск пишет только изменившиеся заметки. Скрипт ничего не удаляет и не
+трогает документы с другими ID. Заметку, чей текст уже лежит в банке под
+другим ID (ранний импорт через omp `retain`), он пропускает, а похожие
+документы перечисляет в отчёте для ручного разбора.
+
+Обязательные правила (заметки `type: feedback` и `type: user`) остаются
+файлами, и `MEMORY.md` индексирует только их: recall не гарантирует, что
+правило попадёт в контекст, а индекс правил агент читает в начале каждой
+сессии. Остальные заметки после импорта лежат в архиве
+`memory.archived-<дата>/` рядом.
 
 ## curl
 
