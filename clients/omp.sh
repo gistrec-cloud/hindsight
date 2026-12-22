@@ -30,7 +30,7 @@ ENV_FILE="$HOME/.omp/agent/.env"
 PROJECTS_DIR="${HINDSIGHT_PROJECTS_DIR:-$HOME/Projects}"
 SECRET="${AGENT_SECRET:-$HOME/Projects/agent-guard/agent-access/agent-secret}"
 TOKEN_REF="op://Agent Access/hindsight-clients/omp-mac"
-UNTRUSTED=("$HOME/Projects/bug-hunt")
+UNTRUSTED=("$HOME/Projects/bug-hunt" "$HOME/Projects/loom-hunt")
 SETTINGS=(
   "hindsight.apiUrl https://hindsight.gistrec.cloud"
   "hindsight.bankId gistrec"
