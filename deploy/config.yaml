@@ -71,7 +71,8 @@ edge_max_body: 32m
 # видны всем, кто его читает, поэтому admin лежит в «Gistrec Cloud».
 client_acl:
   curl: { admin: true }
-  omp-mac: { banks: [gistrec] }
+  # loom-hunt — отдельный банк: его сессии читают чужие issue, PR и код.
+  omp-mac: { banks: [gistrec, loom-hunt] }
   claude-code: { banks: [gistrec] }
   agent: { banks: [gistrec], temp_prefixes: [smoke-, bench-] }
 

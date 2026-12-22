@@ -127,6 +127,10 @@ check "ACL: /version" 502 "$(https "$api" /v1/version "${good[@]}")"
 check "ACL: временный банк agent" 502 "$(https "$api" /v1/default/banks/bench-20261205-1 -X DELETE "${good[@]}")"
 check "ACL: временный банк не для omp-mac" 403 "$(https "$api" /v1/default/banks/bench-20261205-1 -X DELETE "${omp[@]}")"
 check "ACL: omp-mac в своём банке" 502 "$(https "$api" "/v1/default/banks/$bank/memories/recall" -X POST "${omp[@]}")"
+check "ACL: omp-mac в банке loom-hunt" 502 "$(https "$api" /v1/default/banks/loom-hunt/memories/recall -X POST "${omp[@]}")"
+check "ACL: omp-mac создаёт банк loom-hunt" 502 "$(https "$api" /v1/default/banks/loom-hunt -X PUT "${omp[@]}")"
+check "ACL: omp-mac удаляет банк loom-hunt" 403 "$(https "$api" /v1/default/banks/loom-hunt -X DELETE "${omp[@]}")"
+check "ACL: банк loom-hunt не для agent" 403 "$(https "$api" /v1/default/banks/loom-hunt/memories/list "${good[@]}")"
 check "ACL: admin, список банков" 502 "$(https "$api" /v1/default/banks "${admin[@]}")"
 # Операции своего банка, которые затрагивают другой банк или всё сразу, — только admin.
 for op in "POST clone" "POST aliases" "GET aliases" "POST transfer/import" "POST transfer/export" \
