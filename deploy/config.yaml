@@ -152,6 +152,9 @@ embeddings_onnx:
   # hidden_size в config.json hs-embed-1
   dimensions: 384
   pooling: mean
+  # Текстов за проход. С дефолтными 32 процесс вырастает на 0.6–0.9 ГБ и около
+  # 0.5 ГБ не отдаёт обратно (docs/models.md).
+  batch_size: 8
   # hs-embed-1 обучен без префиксов. Пустая строка доходит до пода как пустая
   # переменная, и Hindsight берёт её, а не свои "query: "/"passage: ":
   # os.getenv(name, default) возвращает "" (config.py:3654-3659, 5426-5428).
@@ -161,6 +164,9 @@ reranker_onnx:
   model_path: /models/rerank/onnx/model_quint8_avx2.onnx
   tokenizer_path: /models/rerank
   threads: 2
+  # Пар за проход. С дефолтными 32 один recall с длинным запросом занимает
+  # +1.5 ГБ и упирается в лимит памяти API (docs/models.md).
+  batch_size: 4
   max_candidates: 50
 
 # Не чаще раза в 6 ч на mental model: защита от runaway refresh (issue #6471).

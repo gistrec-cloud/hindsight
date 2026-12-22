@@ -224,6 +224,7 @@ def api_env(v):
         "HINDSIGHT_API_EMBEDDINGS_ONNX_TOKENIZER_NAME_OR_PATH": emb["tokenizer_path"],
         "HINDSIGHT_API_EMBEDDINGS_ONNX_DIMENSIONS": emb["dimensions"],
         "HINDSIGHT_API_EMBEDDINGS_ONNX_POOLING": emb["pooling"],
+        "HINDSIGHT_API_EMBEDDINGS_ONNX_BATCH_SIZE": emb["batch_size"],
         # Пустые префиксы выставляются явно: пустая переменная отключает дефолтные
         # "query: "/"passage: " Hindsight (os.getenv(name, default) вернёт "").
         "HINDSIGHT_API_EMBEDDINGS_ONNX_QUERY_PREFIX": emb["query_prefix"],
@@ -232,6 +233,7 @@ def api_env(v):
         "HINDSIGHT_API_RERANKER_ONNX_MODEL_PATH": rr["model_path"],
         "HINDSIGHT_API_RERANKER_ONNX_TOKENIZER_NAME_OR_PATH": rr["tokenizer_path"],
         "HINDSIGHT_API_RERANKER_ONNX_THREADS": rr["threads"],
+        "HINDSIGHT_API_RERANKER_ONNX_BATCH_SIZE": rr["batch_size"],
         "HINDSIGHT_API_RERANKER_MAX_CANDIDATES": rr["max_candidates"],
         "HINDSIGHT_API_MODEL_INIT_TIMEOUT": 300,
         "HINDSIGHT_API_TEXT_SEARCH_EXTENSION_NATIVE_LANGUAGE": "simple",
