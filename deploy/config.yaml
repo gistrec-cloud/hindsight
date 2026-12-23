@@ -69,10 +69,11 @@ edge_max_body: 32m
 # префиксом из temp_prefixes. admin: true — все пути. Это граница между
 # клиентами, пока у клиента нет чужого токена: токены одного хранилища 1Password
 # видны всем, кто его читает, поэтому admin лежит в «Gistrec Cloud».
+# Репозиторий публичный: здесь только общий банк. Остальные банки и клиенты —
+# в 1Password, private_clients в secrets.tpl.json (docs/operations.md).
 client_acl:
   curl: { admin: true }
-  # loom-hunt — отдельный банк: его сессии читают чужие issue, PR и код.
-  omp-mac: { banks: [gistrec, loom-hunt] }
+  omp-mac: { banks: [gistrec] }
   claude-code: { banks: [gistrec] }
   agent: { banks: [gistrec], temp_prefixes: [smoke-, bench-] }
 

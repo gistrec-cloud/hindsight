@@ -93,6 +93,32 @@ def fail(errors):
     sys.exit(1)
 
 
+def merge_private(v):
+    """private_clients из секретов → client_acl и client_tokens. Клиенту из
+    config.yaml добавляет банки, новому клиенту нужен ещё token. Нет ключа —
+    отказ: иначе деплой молча отнял бы доступ к приватным банкам."""
+    private = v.pop("private_clients", None)
+    if not isinstance(private, dict):
+        fail(["private_clients: нужен JSON-объект {клиент: {banks: [...], token}}, пустой — {}"])
+    acl, tokens, errors = dict(v["client_acl"]), dict(v["client_tokens"]), []
+    for name, rule in private.items():
+        if not isinstance(rule, dict) or set(rule) - {"banks", "token"}:
+            errors.append(f"private_clients.{name}: ключи — banks, token")
+        elif not isinstance(rule.get("banks"), list) or not rule["banks"]:
+            errors.append(f"private_clients.{name}: banks — непустой список")
+        elif name in acl:
+            if "token" in rule:
+                errors.append(f"private_clients.{name}: token уже задан в client_tokens")
+            acl[name] = {**acl[name], "banks": (acl[name].get("banks") or []) + rule["banks"]}
+        elif not isinstance(rule.get("token"), str):
+            errors.append(f"private_clients.{name}: новому клиенту нужен token")
+        else:
+            acl[name], tokens[name] = {"banks": rule["banks"]}, rule["token"]
+    if errors:
+        fail(errors)
+    v["client_acl"], v["client_tokens"] = acl, tokens
+
+
 def validate(v):
     """Форма настроек и секретов: лучше упасть здесь, чем на хосте."""
     errors = []
@@ -331,6 +357,7 @@ def render(args):
     facts = json.loads(Path(args.facts).read_text())
     v.update(secrets)
     v.update(facts)
+    merge_private(v)
     validate(v)
 
     v["generated_by"] = GENERATED_BY

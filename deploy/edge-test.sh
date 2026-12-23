@@ -127,10 +127,16 @@ check "ACL: /version" 502 "$(https "$api" /v1/version "${good[@]}")"
 check "ACL: временный банк agent" 502 "$(https "$api" /v1/default/banks/bench-20261205-1 -X DELETE "${good[@]}")"
 check "ACL: временный банк не для omp-mac" 403 "$(https "$api" /v1/default/banks/bench-20261205-1 -X DELETE "${omp[@]}")"
 check "ACL: omp-mac в своём банке" 502 "$(https "$api" "/v1/default/banks/$bank/memories/recall" -X POST "${omp[@]}")"
-check "ACL: omp-mac в банке loom-hunt" 502 "$(https "$api" /v1/default/banks/loom-hunt/memories/recall -X POST "${omp[@]}")"
-check "ACL: omp-mac создаёт банк loom-hunt" 502 "$(https "$api" /v1/default/banks/loom-hunt -X PUT "${omp[@]}")"
-check "ACL: omp-mac удаляет банк loom-hunt" 403 "$(https "$api" /v1/default/banks/loom-hunt -X DELETE "${omp[@]}")"
-check "ACL: банк loom-hunt не для agent" 403 "$(https "$api" /v1/default/banks/loom-hunt/memories/list "${good[@]}")"
+# private_clients фикстур: private-a добавлен omp-mac, private-b — банк нового клиента laptop.
+laptop=(-H "Authorization: Bearer $(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["private_clients"]["laptop"]["token"])' "$fixtures/secrets.json")")
+check "ACL: omp-mac в приватном банке" 502 "$(https "$api" /v1/default/banks/private-a/memories/recall -X POST "${omp[@]}")"
+check "ACL: omp-mac создаёт приватный банк" 502 "$(https "$api" /v1/default/banks/private-a -X PUT "${omp[@]}")"
+check "ACL: omp-mac удаляет приватный банк" 403 "$(https "$api" /v1/default/banks/private-a -X DELETE "${omp[@]}")"
+check "ACL: приватный банк не для agent" 403 "$(https "$api" /v1/default/banks/private-a/memories/list "${good[@]}")"
+check "ACL: приватный клиент создаёт свой банк" 502 "$(https "$api" /v1/default/banks/private-b -X PUT "${laptop[@]}")"
+check "ACL: приватный клиент не в общем банке" 403 "$(https "$api" "/v1/default/banks/$bank/memories/recall" -X POST "${laptop[@]}")"
+check "ACL: приватный клиент не в банке omp-mac" 403 "$(https "$api" /v1/default/banks/private-a/memories/recall -X POST "${laptop[@]}")"
+check "ACL: omp-mac не в банке приватного клиента" 403 "$(https "$api" /v1/default/banks/private-b/memories/recall -X POST "${omp[@]}")"
 check "ACL: admin, список банков" 502 "$(https "$api" /v1/default/banks "${admin[@]}")"
 # Операции своего банка, которые затрагивают другой банк или всё сразу, — только admin.
 for op in "POST clone" "POST aliases" "GET aliases" "POST transfer/import" "POST transfer/export" \

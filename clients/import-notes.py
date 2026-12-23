@@ -5,7 +5,7 @@
 
 Без DIR берутся каталоги, где банк подключён: memory.backend: hindsight в
 DIR/.omp/config.yml (~/Projects на глубине 1–2) или MCP hindsight-gistrec в
-~/.claude.json. Каталоги внутри UNTRUSTED отвергаются. Worktree сводятся к
+~/.claude.json. Каталоги внутри UNTRUSTED и из UNTRUSTED_FILE отвергаются. Worktree сводятся к
 основному checkout: его <slug> и его retainContext.
 
 Заметка ~/.claude/projects/<slug>/memory/<file>.md (кроме MEMORY.md) становится
@@ -48,6 +48,7 @@ PROJECTS = os.path.join(HOME, "Projects")
 CLAUDE_DIR = os.path.join(HOME, ".claude")
 CLAUDE_JSON = os.path.join(HOME, ".claude.json")
 UNTRUSTED = [os.path.join(PROJECTS, "bug-hunt")]
+UNTRUSTED_FILE = os.path.join(HOME, ".config", "hindsight", "untrusted")
 PREFIX = "claude-memory:"
 # Транскрипты сессий, а не импортированные заметки: omp пишет сессию документом
 # с ID сессии (UUID, иногда с -<ms>), плагин Claude Code — conversation:<id>.
@@ -97,7 +98,12 @@ def enabled_dirs():
 
 def untrusted(d):
     """Недоверенная зона, в которой лежит d, или None."""
-    for u in UNTRUSTED:
+    try:
+        with open(UNTRUSTED_FILE) as f:
+            private = [line for line in f.read().splitlines() if line]
+    except OSError:
+        die(f"нет {UNTRUSTED_FILE} (недоверенные каталоги, может быть пустым)")
+    for u in UNTRUSTED + private:
         u = real(u)
         if d == u or d.startswith(u + os.sep):
             return u

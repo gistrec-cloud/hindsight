@@ -16,7 +16,8 @@
 # проектный .omp/config.yml только из каталога запуска, поэтому исключение в
 # bug-hunt не закрыло бы склонированные туда чужие репозитории. Каталог без
 # своего memory.backend остаётся на общем (mnemopi); hindsight.* в общем конфиге
-# без него ни на что не влияют. Каталоги внутри UNTRUSTED enable отвергает.
+# без него ни на что не влияют. Каталоги внутри UNTRUSTED и из UNTRUSTED_FILE
+# (по абсолютному пути на строку) enable отвергает; без этого файла — отказ.
 #
 # retainContext с именем репозитория omp отправляет с каждым retain. Сервер
 # кладёт его в промпт извлечения фактов и в колонку context документа и факта,
@@ -30,7 +31,8 @@ ENV_FILE="$HOME/.omp/agent/.env"
 PROJECTS_DIR="${HINDSIGHT_PROJECTS_DIR:-$HOME/Projects}"
 SECRET="${AGENT_SECRET:-$HOME/Projects/agent-guard/agent-access/agent-secret}"
 TOKEN_REF="op://Agent Access/hindsight-clients/omp-mac"
-UNTRUSTED=("$HOME/Projects/bug-hunt" "$HOME/Projects/loom-hunt")
+UNTRUSTED=("$HOME/Projects/bug-hunt")
+UNTRUSTED_FILE="$HOME/.config/hindsight/untrusted"
 SETTINGS=(
   "hindsight.apiUrl https://hindsight.gistrec.cloud"
   "hindsight.bankId gistrec"
@@ -191,10 +193,11 @@ EOF
 check_dir() {
   local dir u ctx
   dir="$(cd "$1" 2>/dev/null && pwd -P)" || die "нет каталога $1"
-  for u in "${UNTRUSTED[@]}"; do
-    u="$(cd "$u" 2>/dev/null && pwd -P)" || continue
+  [[ -r $UNTRUSTED_FILE ]] || die "нет $UNTRUSTED_FILE (недоверенные каталоги, может быть пустым)"
+  while IFS= read -r u; do
+    u="$(cd "${u:-/nonexistent}" 2>/dev/null && pwd -P)" || continue
     [[ $dir == "$u" || $dir == "$u"/* ]] && die "$dir внутри недоверенной зоны $u"
-  done
+  done < <(printf '%s\n' "${UNTRUSTED[@]}"; cat "$UNTRUSTED_FILE"; echo)
   # Явный exit: внутри $(…) bash 3.2 не наследует set -e.
   ctx="$(retain_context "$dir")" || exit 1
   plan_config "$dir/.omp/config.yml" "$ctx" || exit 1
