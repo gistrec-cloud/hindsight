@@ -18,8 +18,9 @@
 #                                         (hooks, no-hooks, no-opt-in).
 #
 # Local, а не user scope: user открыл бы банк во всех проектах, включая
-# bug-hunt, где агенты читают чужой код. Каталоги внутри UNTRUSTED скрипт
-# отвергает. Токен MCP отдаёт headersHelper (HELPER) при каждом подключении; в
+# bug-hunt, где агенты читают чужой код. Каталоги внутри UNTRUSTED и из
+# UNTRUSTED_FILE (по абсолютному пути на строку) скрипт отвергает, без этого
+# файла — отказ. Токен MCP отдаёт headersHelper (HELPER) при каждом подключении; в
 # ~/.claude.json лежит только путь к нему. Перед записью enable проверяет, что
 # сервер принимает initialize с токеном из helper. Токены не печатаются и не
 # попадают в аргументы команд (printf — встроенная).
@@ -52,7 +53,8 @@ API=https://hindsight.gistrec.cloud
 URL=$API/mcp/gistrec/
 HELPER="${HINDSIGHT_MCP_HEADERS:-$HOME/Projects/agent-guard/agent-access/hindsight-mcp-headers}"
 CONFIG="${CLAUDE_CONFIG_DIR:-$HOME}/.claude.json"
-UNTRUSTED=("$HOME/Projects/bug-hunt" "$HOME/Projects/loom-hunt")
+UNTRUSTED=("$HOME/Projects/bug-hunt")
+UNTRUSTED_FILE="$HOME/.config/hindsight/untrusted"
 WANT="{\"type\":\"http\",\"url\":\"$URL\",\"headersHelper\":\"$HELPER\"}"
 PLUGIN_PKG=@vectorize-io/hindsight-coding-agents
 PLUGIN_VERSION=0.9.1
@@ -110,10 +112,11 @@ except OSError as e:
 check_dir() {
   local dir u
   dir="$(cd "$1" 2>/dev/null && pwd -P)" || die "нет каталога $1"
-  for u in "${UNTRUSTED[@]}"; do
-    u="$(cd "$u" 2>/dev/null && pwd -P)" || continue
+  [[ -r $UNTRUSTED_FILE ]] || die "нет $UNTRUSTED_FILE (недоверенные каталоги, может быть пустым)"
+  while IFS= read -r u; do
+    u="$(cd "${u:-/nonexistent}" 2>/dev/null && pwd -P)" || continue
     [[ $dir == "$u" || $dir == "$u"/* ]] && die "$dir внутри недоверенной зоны $u"
-  done
+  done < <(printf '%s\n' "${UNTRUSTED[@]}"; cat "$UNTRUSTED_FILE"; echo)
   printf '%s' "$dir"
 }
 

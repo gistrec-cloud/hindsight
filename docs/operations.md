@@ -86,6 +86,7 @@ deploy/init-1password.sh --s3 <путь к infra>
 | `hindsight-backup-s3` | `access_key_id`, `secret_access_key` | ключ storage бэкапа | output terraform в infra: `s3_hindsight_backups_access_key` / `_secret_key` |
 | `hindsight-clients` (хранилище **Agent Access**) | `omp-mac`, `claude-code`, `agent` | токены агентов, имя поля = имя клиента; агенты читают их read-only service account'ом (`agent-secret`, [clients.md](clients.md#токены)) | `openssl rand -hex 32` на каждого |
 | `hindsight-admin` | `curl` | админский токен, все банки; человек читает его `op read` с Touch ID | `openssl rand -hex 32` |
+| `hindsight-private-clients` | `clients` | приватные банки и клиенты, JSON ([ниже](#приватные-банки)) | скрипт создаёт `{}` |
 | `hindsight-backup age identity` (Document) | | приватный ключ age; `deploy.sh` его не читает | файл `age-keygen` целиком |
 
 Правила для ручной правки:
@@ -99,6 +100,25 @@ deploy/init-1password.sh --s3 <путь к infra>
 - Секретное окружение API сверх перечисленного (ключ другого провайдера для
   операции, `CLAUDE_CODE_OAUTH_TOKEN`) задаётся ключом `llm_secret_env` в
   `secrets.tpl.json` и попадает в Secret `hindsight-api`.
+
+### Приватные банки
+
+`deploy/config.yaml` публичный, поэтому банки кроме `gistrec` и клиенты для
+других машин лежат в поле `clients` записи `hindsight-private-clients`
+(хранилище **Gistrec Cloud**). `render.py` добавляет их к `client_acl` и
+`client_tokens`:
+
+```json
+{
+  "omp-mac": {"banks": ["<банк>"]},
+  "<новый клиент>": {"token": "<openssl rand -hex 32>", "banks": ["<банк>"]}
+}
+```
+
+- Клиенту из `config.yaml` добавляются банки, новому клиенту нужен `token`.
+- Без записи или с неверным JSON деплой останавливается до изменений на хосте.
+- После правки — `deploy/deploy.sh`, перезапускается только edge. Сам банк
+  создаёт omp при первой сессии.
 
 ## Первый деплой
 

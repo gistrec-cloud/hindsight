@@ -157,6 +157,16 @@ for title in hindsight-clients hindsight-admin; do
   fi
 done
 
+# Приватные клиенты и банки: пустой объект, заполняют в приложении 1Password.
+title=hindsight-private-clients
+vault="$(vault_of "$title")"
+if exists "$title" "$vault"; then
+  log "«${title}» уже есть"
+else
+  json="$(printf 'clients\t{}\n' | to_json "$title")"
+  token_items+=("$title" "$vault" "$json")
+fi
+
 if exists hindsight "$main_vault"; then
   log "«hindsight» уже есть"
   exists "$AGE_DOC" "$VAULT" || log "внимание: нет документа «${AGE_DOC}» — бэкап не расшифровать"
